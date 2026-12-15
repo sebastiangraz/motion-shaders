@@ -1,5 +1,5 @@
-# shader-template
+# Mesh Gradient
 
-Starting point for a new shader repo. It holds only the GitHub Pages deploy workflow, so you can scaffold any stack inside it.
+Animated two-colour mesh gradient with drifting blobs, domain warp and grain. Extracted from doticon.
 
-Create a repo from it with `npm run new` in [shader-collection](https://github.com/sebastiangraz/shader-collection). That script replaces this README.
+https://sebastiangraz.github.io/mesh-gradient/ · part of the [Shader Collection](https://sebastiangraz.github.io/shader-collection/)
