@@ -1,0 +1,16 @@
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+jobs:
+  pages:
+    if: ${{ !github.event.repository.is_template }} # skip in the template repo itself
+    uses: sebastiangraz/shader-collection/.github/workflows/deploy-pages.yml@main
