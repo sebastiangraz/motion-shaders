@@ -1,11 +1,11 @@
-# Mesh Gradient
+# Motion Shaders
 
 Animated WebGPU shaders with a live control panel and video export. The panel's Shader list switches between styles; each has its own settings, and all of them share the canvas and the export.
 
 - **Mesh Gradient**: an animated two-colour mesh gradient with drifting blobs, domain warp and grain. First extracted from [doticon's `Shader.tsx`](https://github.com/sebastiangraz/doticon/blob/e3b1ded7bb6d289caf109135ec55c616c221e74e/src/components/Shader/Shader.tsx), now on the newer copy from hatchet-marketing.
 - **Glass Bubbles**: a placeholder, Voronoi bubbles.
 
-https://sebastiangraz.github.io/mesh-gradient/ · part of the [Shader Collection](https://sebastiangraz.github.io/shader-collection/)
+https://sebastiangraz.github.io/motion-shaders/ · part of the [Shader Collection](https://sebastiangraz.github.io/shader-collection/)
 
 ```sh
 npm install
