@@ -1,0 +1,48 @@
+/* Matches grUI's field surface (its base .input class is not exported). */
+.group {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-height: 2.5rem;
+  padding: 0 0.5rem 0 0.625rem;
+  border-radius: var(--radius);
+  corner-shape: superellipse(1.45);
+  box-shadow: 0 0.75px 0 0 color-mix(in srgb, var(--fg) 6%, transparent) inset;
+  background: color-mix(in srgb, var(--fg) 5%, var(--bg));
+}
+
+.swatch {
+  flex: none;
+  width: 1.25rem;
+  height: 1.25rem;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: none;
+  cursor: pointer;
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--fg) 12%, transparent);
+  &::-webkit-color-swatch-wrapper {
+    padding: 0;
+  }
+  &::-webkit-color-swatch {
+    border: none;
+    border-radius: 50%;
+  }
+  &::-moz-color-swatch {
+    border: none;
+    border-radius: 50%;
+  }
+}
+
+.hex {
+  flex: 1;
+  min-width: 0;
+  width: 100%;
+  padding: 0.5rem 0;
+  border: none;
+  background: transparent;
+  font: inherit;
+  color: inherit;
+  font-feature-settings: "tnum" on;
+  text-transform: uppercase;
+}

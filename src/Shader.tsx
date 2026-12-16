@@ -1,9 +1,12 @@
-// Extracted from doticon's React component:
-// https://github.com/sebastiangraz/doticon/blob/e3b1ded7bb6d289caf109135ec55c616c221e74e/src/components/Shader/Shader.tsx
-// The shader, tuning and WebGL setup are unchanged; the React wrapper is now mountShader() below.
+// From hatchet-marketing's src/components/Shader/Shader.tsx (newer than the doticon copy).
+// The GLSL, SHADER_TUNING values and WebGL helpers are unchanged. Changes here:
+// - a `tuning` prop overrides SHADER_TUNING values live;
+// - the WebGL program is built once and the draw loop picks up prop changes, so the
+//   animation keeps running (rebuilding it would restart the clock);
+// - time advances per frame, so changing `speed` does not jump the animation;
+// - default colours are hatchet's --accent / --accent-1 values instead of the CSS variables.
+import { useEffect, useLayoutEffect, useRef } from "react";
 import styles from "./shader.module.css";
-
-/** Which space to blend `color` / `color2` (and mesh mixes) in. Default: OKLAB. */
 export const COLOR_MIX_SPACE = {
   /** Mix raw sRGB channels (legacy; can look muddy / too dark mid-blend). */
   SRGB: 0,
@@ -18,27 +21,30 @@ export const COLOR_MIX_SPACE = {
 export type ColorMixSpaceId =
   (typeof COLOR_MIX_SPACE)[keyof typeof COLOR_MIX_SPACE];
 
-export interface ShaderOptions {
+interface ShaderProps {
   color?: string;
   color2?: string;
   speed?: string;
   /** Overall layer strength (0–1). Lower = more of the page shows through. */
   opacity?: number;
+  /** Overrides for `SHADER_TUNING`, applied live. */
+  tuning?: Partial<ShaderTuning>;
   className?: string;
 }
 
 /**
  * Central place to tune the mesh gradient. Edit here — no need to touch GLSL literals.
- * (Values are sent as uniforms when the WebGL program is created; `tune()` changes them live.)
+ * (Values are uploaded as uniforms when the WebGL program is created; the `tuning` prop
+ * overrides any of them live.)
  */
 export const SHADER_TUNING = {
   /** Multiplies time from the `speed` prop (higher = faster motion / drift). */
   animationTimeScale: 1,
 
   /** Domain warp: UV frequency inside simplex (higher = smaller / finer warp cells). */
-  warpUvScale: 1.6, // default: 1.1
+  warpUvScale: 1.8, // default: 1.1
   /** How strongly UV is pushed by warp noise (mesh “liquidity”). */
-  warpStrength: 0.18, // default: 0.24
+  warpStrength: 0.17, // default: 0.24
   /** Time drift on warp noise (x+, y+, x−, y− channels). */
   warpTimeX1: 0.14, // default: 0.14
   warpTimeY1: 0.09, // default: 0.09
@@ -58,37 +64,37 @@ export const SHADER_TUNING = {
   blobGaussianTightness: 5, // default: 3.8
 
   /** Mesh color stops: mix factors toward color2 for the two in-between samples. */
-  meshMixTowardColor2A: 0.4, // default: 0.32
-  meshMixTowardColor2B: 0.6, // default: 0.68
+  meshMixTowardColor2A: 0.5, // default: 0.32
+  meshMixTowardColor2B: 0.5, // default: 0.68
   /** Bright “core” tint: multiply midpoint RGB (highlights). */
-  highlightIntensity: 1, // default: 1.14
+  highlightIntensity: 0.1, // default: 1.14
   /** How much highlight is mixed in near strongest blobs [0–1]. */
-  highlightMix: 0.2, // default: 0.12
+  highlightMix: 0.001, // default: 0.12
 
   /** Organic intermix noise: UV scale (higher = finer grain in the blend). */
-  blendNoiseScale: 3, // default: 5.5
+  blendNoiseScale: 1.15, // default: 5.5
   blendNoiseTimeX: 0.18, // default: 0.18
   blendNoiseTimeY: 0.4, // default: 0.14
   /** How much blend noise replaces the weighted mesh [0–1] (“complexity”). */
-  blendNoiseMix: 0.25, // default: 0.38 // good: 0.2
+  blendNoiseMix: 1.1, // default: 0.38 // good: 0.2
 
   /** Film grain: screen-space frequency. */
-  grainScale: 3.1, // default: 3.1
+  grainScale: 0.45, // default: 3.1
   grainTimeX: 3.7, // default: 3.7
   grainTimeY: 2.9, // default: 2.9
   /** Grain RGB offset strength. */
-  grainStrength: 0.025, // default: 0.055
+  grainStrength: 0.05, // default: 0.055
 
   /**
    * Linear exposure multiplier applied before premultiplying (1 = neutral, >1 = brighter).
    * Useful to restore brightness lost when correcting premultiplied alpha output.
    */
-  colorExposure: 2.5, // default: 1.0
+  colorExposure: 1.1, // default: 1.0
   /**
    * Saturation multiplier in linear-light space (1 = neutral, >1 = more vivid, 0 = greyscale).
    * Restores vibrancy without affecting overall luminance.
    */
-  colorSaturation: 1.2, // default: 1.0
+  colorSaturation: 1.1, // default: 1.0
 
   /** Alpha blob: floor + range * peak^power (shape of opaque regions). */
   alphaBlobFloor: 0.3, // default: 0.2
@@ -102,34 +108,22 @@ export const SHADER_TUNING = {
    * How much RGB luminance drives opacity (0 = off, 1 = strong).
    * Brighter colors read as more opaque; dark mixes stay more transparent.
    */
-  colorLuminanceToAlpha: 2.9, // default: 0.22
+  colorLuminanceToAlpha: 0, // default: 0.22
 
   /**
    * Vertical linear mask (UV space: 0 = bottom of canvas, 1 = top).
    * Opacity ramps from 0 at `verticalMaskYBottom` to 1 at `verticalMaskYTop`.
    * Default is full-height linear: opaque at top, transparent at bottom.
    */
-  verticalMaskYBottom: 0.5,
-  verticalMaskYTop: 1,
-  /**
-   * Power applied to the vertical mask after smoothstep (1 = linear, >1 = aggressive falloff).
-   * Higher values push the low-opacity regions closer to zero while leaving the fully
-   * opaque top unchanged — effectively shortening the visible gradient band.
-   */
-  verticalMaskPower: 1,
+  verticalMaskYBottom: 0,
+  verticalMaskYTop: 0,
+  verticalMaskPower: 0,
 
   /** Blending space for all color mixes — see `COLOR_MIX_SPACE`. */
   colorMixSpace: COLOR_MIX_SPACE.SRGB,
 } as const;
 
 export type ShaderTuning = Record<keyof typeof SHADER_TUNING, number>;
-
-export interface MountedShader {
-  /** Changes tuning values live, e.g. `tune({ warpStrength: 0.3 })`. */
-  tune: (changes: Partial<ShaderTuning>) => void;
-  /** Stops the animation and removes the canvas. */
-  destroy: () => void;
-}
 
 const VERTEX_SOURCE = /* glsl */ `
 attribute vec2 a_position;
@@ -581,168 +575,209 @@ const createProgram = (
   return program;
 };
 
-/**
- * Creates the shader canvas inside `parent` and starts animating.
- * Returns `tune()` to change tuning values live and `destroy()` to stop and remove it.
- */
-export const mountShader = (
-  parent: HTMLElement,
-  {
-    color = "#1E91AF",
-    color2 = "#F7ED2C",
-    speed = "35s",
-    opacity = 1,
-    className,
-  }: ShaderOptions = {},
-): MountedShader => {
-  const canvas = document.createElement("canvas");
-  canvas.className = `${styles.canvas}${className ? ` ${className}` : ""}`;
-  parent.appendChild(canvas);
+type LiveProps = Required<
+  Pick<ShaderProps, "color" | "color2" | "speed" | "opacity">
+> &
+  Pick<ShaderProps, "tuning">;
 
-  let debounceTimer: number | undefined;
-
-  const onWindowResize = () => {
-    canvas.classList.add(styles.resizeHidden);
-    if (debounceTimer !== undefined) window.clearTimeout(debounceTimer);
-    debounceTimer = window.setTimeout(() => {
-      debounceTimer = undefined;
-      canvas.classList.remove(styles.resizeHidden);
-    }, RESIZE_SHOW_DEBOUNCE_MS);
-  };
-
-  window.addEventListener("resize", onWindowResize);
-
-  const removeCanvas = () => {
-    window.removeEventListener("resize", onWindowResize);
-    if (debounceTimer !== undefined) window.clearTimeout(debounceTimer);
-    canvas.remove();
-  };
-
-  const gl = canvas.getContext("webgl", {
-    alpha: true,
-    antialias: false,
-    preserveDrawingBuffer: false,
+export const Shader = ({
+  color = "#3392FF",
+  color2 = "#BC46DD",
+  speed = "35s",
+  opacity = 1,
+  tuning,
+  className,
+}: ShaderProps) => {
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const rafRef = useRef<number>(0);
+  // The draw loop reads the latest props from here, so the program is never rebuilt.
+  const liveRef = useRef<LiveProps>({ color, color2, speed, opacity, tuning });
+  useLayoutEffect(() => {
+    liveRef.current = { color, color2, speed, opacity, tuning };
   });
-  if (!gl) {
-    console.warn("[Shader] WebGL not available");
-    return { tune: () => {}, destroy: removeCanvas };
-  }
 
-  const program = createProgram(gl, VERTEX_SOURCE, FRAGMENT_SOURCE);
-  if (!program) return { tune: () => {}, destroy: removeCanvas };
+  useLayoutEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
 
-  gl.useProgram(program);
-  let tuning: ShaderTuning = SHADER_TUNING;
-  applyShaderTuning(gl, program, tuning);
+    let debounceTimer: number | undefined;
+    // Track width separately so we can ignore height-only resize events.
+    // Safari on iOS fires window.resize as the browser chrome (address bar)
+    // animates in/out during scroll — only the viewport height changes in that
+    // case. Hiding the canvas on every such event causes flickering while
+    // scrolling past the shader.
+    let prevWidth = window.innerWidth;
 
-  gl.enable(gl.BLEND);
-  // Premultiplied alpha blend: source RGB is already scaled by alpha.
-  gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    const onWindowResize = () => {
+      const nextWidth = window.innerWidth;
+      if (nextWidth === prevWidth) return;
+      prevWidth = nextWidth;
 
-  const posBuffer = gl.createBuffer();
-  gl.bindBuffer(gl.ARRAY_BUFFER, posBuffer);
-  gl.bufferData(
-    gl.ARRAY_BUFFER,
-    new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]),
-    gl.STATIC_DRAW,
-  );
+      canvas.classList.add(styles.resizeHidden);
+      if (debounceTimer !== undefined) window.clearTimeout(debounceTimer);
+      debounceTimer = window.setTimeout(() => {
+        debounceTimer = undefined;
+        canvas.classList.remove(styles.resizeHidden);
+      }, RESIZE_SHOW_DEBOUNCE_MS);
+    };
 
-  const aPosition = gl.getAttribLocation(program, "a_position");
-  gl.enableVertexAttribArray(aPosition);
-  gl.vertexAttribPointer(aPosition, 2, gl.FLOAT, false, 0, 0);
+    window.addEventListener("resize", onWindowResize);
+    return () => {
+      window.removeEventListener("resize", onWindowResize);
+      if (debounceTimer !== undefined) window.clearTimeout(debounceTimer);
+      canvas.classList.remove(styles.resizeHidden);
+    };
+  }, []);
 
-  const uResolution = gl.getUniformLocation(program, "u_resolution");
-  const uTime = gl.getUniformLocation(program, "u_time");
-  const uColor1 = gl.getUniformLocation(program, "u_color1");
-  const uColor2 = gl.getUniformLocation(program, "u_color2");
-  const uOpacity = gl.getUniformLocation(program, "u_opacity");
-  const uInputAlpha = gl.getUniformLocation(program, "u_inputAlpha");
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
 
-  gl.uniform1f(uOpacity, Math.min(1, Math.max(0, opacity)));
-
-  const cycleDuration = parseSpeed(speed);
-
-  const probe1 = document.createElement("div");
-  const probe2 = document.createElement("div");
-  probe1.style.cssText = PROBE_STYLE;
-  probe2.style.cssText = PROBE_STYLE;
-  probe1.style.backgroundColor = color;
-  probe2.style.backgroundColor = color2;
-  document.body.appendChild(probe1);
-  document.body.appendChild(probe2);
-
-  let prevRaw1 = "";
-  let prevRaw2 = "";
-
-  const syncColors = (): boolean => {
-    const raw1 = getComputedStyle(probe1).backgroundColor;
-    const raw2 = getComputedStyle(probe2).backgroundColor;
-
-    if (raw1 === prevRaw1 && raw2 === prevRaw2) {
-      return prevRaw1 !== "" && prevRaw2 !== "";
+    const gl = canvas.getContext("webgl", {
+      alpha: true,
+      antialias: false,
+      preserveDrawingBuffer: false,
+    });
+    if (!gl) {
+      console.warn("[Shader] WebGL not available");
+      return;
     }
 
-    const c1 = parseBgColor(raw1);
-    const c2 = parseBgColor(raw2);
-    if (!c1 || !c2) {
-      prevRaw1 = "";
-      prevRaw2 = "";
-      return false;
-    }
+    const program = createProgram(gl, VERTEX_SOURCE, FRAGMENT_SOURCE);
+    if (!program) return;
 
-    prevRaw1 = raw1;
-    prevRaw2 = raw2;
-    gl.uniform3f(uColor1, c1.rgb[0], c1.rgb[1], c1.rgb[2]);
-    gl.uniform3f(uColor2, c2.rgb[0], c2.rgb[1], c2.rgb[2]);
-    const inputA = Math.sqrt(c1.a * c2.a);
-    gl.uniform1f(uInputAlpha, inputA);
-    return true;
-  };
+    gl.useProgram(program);
 
-  const resize = () => {
-    const dpr = Math.min(window.devicePixelRatio ?? 1, 2);
-    const w = canvas.clientWidth;
-    const h = canvas.clientHeight;
-    if (w === 0 || h === 0) return;
-    canvas.width = Math.max(1, Math.floor(w * dpr));
-    canvas.height = Math.max(1, Math.floor(h * dpr));
-    gl.viewport(0, 0, canvas.width, canvas.height);
-    gl.uniform2f(uResolution, canvas.width, canvas.height);
-  };
+    gl.enable(gl.BLEND);
+    // Premultiplied alpha blend: source RGB is already scaled by alpha.
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
 
-  const observer = new ResizeObserver(resize);
-  observer.observe(canvas);
-  resize();
+    const posBuffer = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, posBuffer);
+    gl.bufferData(
+      gl.ARRAY_BUFFER,
+      new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]),
+      gl.STATIC_DRAW,
+    );
 
-  const startTime = performance.now();
-  let raf = 0;
+    const aPosition = gl.getAttribLocation(program, "a_position");
+    gl.enableVertexAttribArray(aPosition);
+    gl.vertexAttribPointer(aPosition, 2, gl.FLOAT, false, 0, 0);
 
-  const draw = () => {
-    gl.clearColor(0, 0, 0, 0);
-    gl.clear(gl.COLOR_BUFFER_BIT);
-    if (syncColors()) {
-      const elapsed = (performance.now() - startTime) / 1000;
-      const t = (elapsed / cycleDuration) * Math.PI * 2;
-      gl.uniform1f(uTime, t);
-      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-    }
-    raf = requestAnimationFrame(draw);
-  };
-  raf = requestAnimationFrame(draw);
+    const uResolution = gl.getUniformLocation(program, "u_resolution");
+    const uTime = gl.getUniformLocation(program, "u_time");
+    const uColor1 = gl.getUniformLocation(program, "u_color1");
+    const uColor2 = gl.getUniformLocation(program, "u_color2");
+    const uOpacity = gl.getUniformLocation(program, "u_opacity");
+    const uInputAlpha = gl.getUniformLocation(program, "u_inputAlpha");
 
-  return {
-    tune: (changes) => {
-      tuning = { ...tuning, ...changes };
-      applyShaderTuning(gl, program, tuning);
-    },
-    destroy: () => {
-      cancelAnimationFrame(raf);
+    let cycleDuration = 60;
+
+    const probe1 = document.createElement("div");
+    const probe2 = document.createElement("div");
+    probe1.style.cssText = PROBE_STYLE;
+    probe2.style.cssText = PROBE_STYLE;
+    document.body.appendChild(probe1);
+    document.body.appendChild(probe2);
+
+    // Applies whichever props changed since the last frame (all of them on the first).
+    let live: LiveProps | null = null;
+    const syncProps = () => {
+      const next = liveRef.current;
+      if (next === live) return;
+      if (!live || next.tuning !== live.tuning) {
+        applyShaderTuning(gl, program, { ...SHADER_TUNING, ...next.tuning });
+      }
+      if (!live || next.opacity !== live.opacity) {
+        gl.uniform1f(uOpacity, Math.min(1, Math.max(0, next.opacity)));
+      }
+      if (!live || next.speed !== live.speed)
+        cycleDuration = parseSpeed(next.speed);
+      // syncColors() below reads the probes back, so this is all a colour change needs.
+      if (!live || next.color !== live.color)
+        probe1.style.backgroundColor = next.color;
+      if (!live || next.color2 !== live.color2)
+        probe2.style.backgroundColor = next.color2;
+      live = next;
+    };
+
+    let prevRaw1 = "";
+    let prevRaw2 = "";
+
+    const syncColors = (): boolean => {
+      const raw1 = getComputedStyle(probe1).backgroundColor;
+      const raw2 = getComputedStyle(probe2).backgroundColor;
+
+      if (raw1 === prevRaw1 && raw2 === prevRaw2) {
+        return prevRaw1 !== "" && prevRaw2 !== "";
+      }
+
+      const c1 = parseBgColor(raw1);
+      const c2 = parseBgColor(raw2);
+      if (!c1 || !c2) {
+        prevRaw1 = "";
+        prevRaw2 = "";
+        return false;
+      }
+
+      prevRaw1 = raw1;
+      prevRaw2 = raw2;
+      gl.uniform3f(uColor1, c1.rgb[0], c1.rgb[1], c1.rgb[2]);
+      gl.uniform3f(uColor2, c2.rgb[0], c2.rgb[1], c2.rgb[2]);
+      const inputA = Math.sqrt(c1.a * c2.a);
+      gl.uniform1f(uInputAlpha, inputA);
+      return true;
+    };
+
+    const resize = () => {
+      const dpr = Math.min(window.devicePixelRatio ?? 1, 2);
+      const w = canvas.clientWidth;
+      const h = canvas.clientHeight;
+      if (w === 0 || h === 0) return;
+      canvas.width = Math.max(1, Math.floor(w * dpr));
+      canvas.height = Math.max(1, Math.floor(h * dpr));
+      gl.viewport(0, 0, canvas.width, canvas.height);
+      gl.uniform2f(uResolution, canvas.width, canvas.height);
+    };
+
+    const observer = new ResizeObserver(resize);
+    observer.observe(canvas);
+    resize();
+
+    let lastTime = performance.now();
+    let t = 0;
+
+    const draw = () => {
+      syncProps();
+      // Advance by this frame's share of a cycle, so a new `speed` carries on from here.
+      const now = performance.now();
+      t += ((now - lastTime) / 1000 / cycleDuration) * Math.PI * 2;
+      lastTime = now;
+
+      gl.clearColor(0, 0, 0, 0);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      if (syncColors()) {
+        gl.uniform1f(uTime, t);
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      }
+      rafRef.current = requestAnimationFrame(draw);
+    };
+    rafRef.current = requestAnimationFrame(draw);
+
+    return () => {
+      cancelAnimationFrame(rafRef.current);
       observer.disconnect();
       probe1.remove();
       probe2.remove();
       gl.deleteBuffer(posBuffer);
       gl.deleteProgram(program);
-      removeCanvas();
-    },
-  };
+    };
+  }, []);
+
+  return (
+    <canvas
+      ref={canvasRef}
+      className={`${styles.canvas}${className ? ` ${className}` : ""}`}
+    />
+  );
 };
