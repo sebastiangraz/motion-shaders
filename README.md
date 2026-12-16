@@ -17,4 +17,4 @@ It draws with WebGPU only (current Chrome), through `src/gpu/`: a shared device,
 
 `npm run dev` adds an Export section to the panel. It renders whole cycles offscreen at full float precision, packs each frame to 10-bit RGB on the GPU, and streams the frames through the dev server (`vite/videoExport.ts`) to a local ffmpeg. ffmpeg writes a lossless 10-bit HEVC mp4 (x265, RGB planes, 4:4:4, tagged sRGB) to `exports/`. Then the dev server decodes the file again, and the export checks that every decoded frame is bit-for-bit the frame it sent.
 
-ffmpeg must be on `PATH` (or set `FFMPEG` to its path) and built with libx265. The video has no alpha, so a see-through `background` comes out over black. Lossless files are large: grain barely compresses. One 20 s cycle at 1920 × 1080, 60 fps takes a few GB.
+ffmpeg 5.1 or newer, built with libx265, must be on `PATH` (or set `FFMPEG` to its path). The video has no alpha, so a see-through `background` comes out over black. Lossless files are large: grain barely compresses. One 20 s cycle at 1920 × 1080, 60 fps takes a few GB.

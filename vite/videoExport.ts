@@ -3,7 +3,7 @@
 // subsampling) to an mp4. When the page is done, the file is decoded again and each frame's
 // SHA-256 sent back, so the page can check the round trip against what it sent.
 //
-// ffmpeg is found on PATH, or set FFMPEG to its path; it needs libx265.
+// ffmpeg 5.1 or newer, with libx265, is found on PATH; or set FFMPEG to its path.
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
@@ -72,12 +72,12 @@ const encodeArgs = (
   ...["-f", "rawvideo", "-pix_fmt", "gbrp10le"],
   ...["-video_size", `${width}x${height}`, "-framerate", String(fps)],
   ...["-i", "pipe:0"],
+  // Tagged full-range sRGB. Set on the frames, because newer ffmpeg (7+) takes the encoder's
+  // colour tags from them and would write "unknown" for raw input.
+  ...["-vf", "setparams=range=pc:color_primaries=bt709:color_trc=iec61966-2-1:colorspace=gbr"],
   // Lossless HEVC coded as RGB, so no colour conversion touches the samples.
   ...["-c:v", "libx265", "-preset", preset, "-pix_fmt", "gbrp10le"],
   ...["-x265-params", "lossless=1:log-level=error"],
-  // Full-range sRGB.
-  ...["-color_range", "pc", "-color_primaries", "bt709"],
-  ...["-color_trc", "iec61966-2-1", "-colorspace", "rgb"],
   // hvc1 rather than hev1, which Apple's players need.
   ...["-tag:v", "hvc1", "-y", file],
 ];
@@ -86,7 +86,7 @@ const encodeArgs = (
 const decodedFrameHashes = async (file: string, frameBytes: number) => {
   const { proc, done } = ffmpeg([
     ...["-loglevel", "info", "-i", file, "-map", "0:v:0"],
-    ...["-vsync", "passthrough", "-f", "rawvideo", "-pix_fmt", "gbrp10le"],
+    ...["-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "gbrp10le"],
     "pipe:1",
   ]);
   const hashes: string[] = [];
