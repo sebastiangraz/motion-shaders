@@ -50,10 +50,16 @@ export interface GlassBubblesSettings extends ShaderSettings {
   /** The rim's profile, 0–1: a circular arc at 0; at 1 its curvature eases in and out, like a
    * squircle's corner, so neither where it starts nor where it ends shows. */
   smoothing: number;
-  /** How strongly big bubbles' rims mirror the big bubbles beside them, 0–1. */
-  reflection: number;
-  /** The water between pressed bubbles. */
-  gap: number;
+  /** How far each big bubble's refractive index strays from the rest's, either way (0–1), so
+   * some bend the view more than others. */
+  refractionSpread: number;
+  /** Where two bubbles overlap, how far below the upper one the lower one lies (0–1): how far the
+   * upper one's lens bends the view of the lower one. */
+  interRefraction: number;
+  /** The range the water between two pressed bubbles is drawn from, for each pair. Where it comes
+   * out negative they overlap instead, one a little above the other. */
+  gapMin: number;
+  gapMax: number;
   /** The dark outline's width and strength (0–1). */
   line: number;
   outline: number;
@@ -88,8 +94,10 @@ export const glassBubbles: ShaderDefinition<GlassBubblesSettings> = {
     refraction: 0.72,
     rim: 0.24,
     smoothing: 0.2,
-    reflection: 0.5,
-    gap: 0.005,
+    refractionSpread: 0.3,
+    interRefraction: 0.2,
+    gapMin: -0.05,
+    gapMax: 0.02,
     line: 0.004,
     outline: 0.85,
   },

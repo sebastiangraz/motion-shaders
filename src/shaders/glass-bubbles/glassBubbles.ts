@@ -16,8 +16,11 @@
 //   below it and a bottom edge what lies above. A small one is all rim, a dome, and shows the
 //   backdrop upside down. With `smoothing` the rim's curvature eases in and out (a squircle's
 //   corner rather than a circle's), so neither where it starts nor where it ends shows as a line.
-// - A big drop's rim is also a convex mirror: near a big neighbour it shows that neighbour's edge,
-//   squeezed against its own outline, most strongly where the rim is steepest.
+//   Each big drop has its own refractive index, so some bend the view more than others.
+// - The water between two pressed drops is different for every pair, anywhere in the gap's range.
+//   Where it comes out negative the two don't meet on a wall but overlap across it, one floating a
+//   little above the other: the upper one's lens bends the view of the lower one too, and its
+//   outline shows through, bent (inter-refraction).
 // - Where the oil meets the water the light is bent away: a thin dark line on the outline.
 // - Over it all, a fine grain, fixed to the frame, varies the lightness.
 // - Every blend is Gaussian: the pixel filter (taps spread as a Gaussian wherever an outline is
@@ -82,14 +85,18 @@ const PARAM_FIELDS = {
   rim: "f32",
   /** 0: the rim is a circular arc; 1: its curvature eases in and out. */
   smoothing: "f32",
-  /** How strongly big bubbles' rims mirror their big neighbours, 0–1. */
-  reflection: "f32",
+  /** How far big bubbles' refractive indices stray from 1, either way (0–1), and how far below an
+   * overlapping bubble the one beneath it lies, as a fraction of the backdrop's depth. */
+  refractionSpread: "f32",
+  inter: "f32",
   /** The noise's cells across the period (a whole number, so it wraps with the world), and how
    * far it moves the drops' outlines at most, in world units. */
   noiseCells: "f32",
   noiseAmp: "f32",
   seed: "f32",
-  gap: "f32",
+  /** The range the water between two bubbles is drawn from, for each pair. */
+  gapMin: "f32",
+  gapMax: "f32",
   line: "f32",
   outline: "f32",
 } as const;
@@ -104,12 +111,11 @@ const NOISE_AMP = 0.15;
 const NOISE_STRETCH = 0.85;
 // How much of the noise's bending small bubbles are spared.
 const SPARED = 0.8;
-
-// A big rim as a convex mirror: what lies beyond its circle shows MIRROR times nearer to it, in
-// the rim's outer MIRROR_DEPTH, fading inwards as the rim flattens. So it shows what lies up to
-// (1 + MIRROR) * MIRROR_DEPTH rims from a point in it.
-const MIRROR = 3;
-const MIRROR_DEPTH = 0.45;
+// How far below an overlapping bubble the one beneath it lies, at an inter-refraction of 1, as a
+// fraction of the backdrop's depth. Floating on the same water, they lie very nearly level: a
+// steep rim bends the view of the backdrop by most of a big bubble's width, and even a fiftieth of
+// that takes the one beneath out of sight in a narrow overlap.
+const INTER_DEPTH = 0.02;
 
 // The pixel filter's taps, for a Gaussian of deviation 1: rings at the radii that split its
 // weight equally (Box–Muller over a stratified grid), each ring turned against the last so no
@@ -281,9 +287,6 @@ const FILTER_SPREAD = 0.4;
 const EDGE_BLUR = 0.3;
 // Where walls meet, corners are rounded by a Gaussian of this many times the rounding's reach.
 const ROUNDING = 0.5;
-const MIRROR = ${MIRROR};
-const MIRROR_DEPTH = ${MIRROR_DEPTH};
-const GHOST_BLUR = 0.7;
 // The grain: the deviation of the lightness (Oklab L) it adds at a strength of 1, and what scales
 // two layers of gradient noise to a deviation of 1.
 const GRAIN = 0.05;
@@ -340,6 +343,28 @@ fn backdrop(px: vec2f) -> vec3f {
   lab = stretch(lab, u.stop3, u.stop4, t);
   lab = stretch(lab, u.stop4, u.stop5, t);
   return max(oklabToLinear(lab), vec3f(0.0));
+}
+
+// A random number in [0, 1) for a bubble and a purpose (\`b\`), or for a pair of bubbles; the seed
+// picks another set.
+fn hash01(a: u32, b: u32) -> f32 {
+  var h = a * 0x8da6b343u + b * 0xd8163841u + u32(u.seed) * 0xcb1ab31fu + 0x9e3779b9u;
+  h ^= h >> 16u;
+  h *= 0x7feb352du;
+  h ^= h >> 15u;
+  h *= 0x846ca68bu;
+  h ^= h >> 16u;
+  return f32(h) * (1.0 / 4294967296.0);
+}
+
+// The purposes of a bubble's own random numbers.
+const FOR_INDEX = 0x68e31da4u;
+const FOR_HEIGHT = 0xb5297a4du;
+
+// The water between bubbles i and j, the same seen from either: anywhere in the gap's range, so
+// that where the range reaches below 0 some pairs overlap.
+fn gapOf(i: u32, j: u32) -> f32 {
+  return mix(u.gapMin, u.gapMax, hash01(min(i, j), max(i, j) ^ 0x1b873593u));
 }
 
 struct Seen {
@@ -458,12 +483,202 @@ fn grainAt(px: vec2f) -> f32 {
 
 // The colour at a point of the frame (in pixels), and whether an outline is near enough that the
 // pixel filter needs all its taps there. A rim needs none: however hard it bends the backdrop, it
-// stays smooth. Also how much a reflected outline darkens it, which is smooth enough to need no
-// filter either, and is left to darken the filtered colour.
+// stays smooth.
 struct Shaded {
   color: vec3f,
   near: bool,
-  ghost: f32,
+}
+
+// The height of a layer that doesn't show.
+const HIDDEN = -1.0;
+// How far outside an outline, in pixels, a pixel can see it: the filter's taps reach less than a
+// pixel from it, and blur an edge by EDGE_BLUR pixels.
+const REACH = 2.5;
+// The steepest a rim gets.
+const STEEPEST = CONTACT_SIN / sqrt(1.0 - CONTACT_SIN * CONTACT_SIN);
+
+// A bubble as a layer over the backdrop, at the pixel.
+struct Layer {
+  i: u32,
+  // From the pixel to its centre, and its radius, in the space it is found in (see \`Seen\`).
+  delta: vec2f,
+  radius: f32,
+  power: f32,
+  // Half the gradient of its power, negated, in the world.
+  g: vec2f,
+  // How far in from its outline the pixel is (negative outside), and the same with rounder
+  // corners, for the lens; both in the world.
+  edge: Inside,
+  shape: Inside,
+  // Its rim's width: all of a small bubble, which makes it a dome.
+  rim: f32,
+  // How far it bends the view: the backdrop's depth below it, times its own refractive index.
+  refraction: f32,
+  // Which lies above which where they overlap; HIDDEN if it doesn't show.
+  height: f32,
+}
+
+fn hidden() -> Layer {
+  var l: Layer;
+  l.height = HIDDEN;
+  return l;
+}
+
+fn layerOf(i: u32, b: Seen, power: f32, w: Warp, px: f32) -> Layer {
+  let own = circle(b, w);
+  // Big bubbles' indices are spread; the small ones' aren't.
+  let index = select(1.0, 1.0 + u.refractionSpread * (2.0 * hash01(i, FOR_INDEX) - 1.0),
+    b.spared == 0.0);
+  return Layer(
+    i, b.delta, b.radius, power, toWorld(b.delta, b.spared, w), own, own,
+    max(min(u.rim, b.radius), px), u.refraction * index, hash01(i, FOR_HEIGHT),
+  );
+}
+
+// A layer cut by its wall with bubble j (seen as b), if they press together. Each pair's water
+// is shared between them as the smaller gives way, so a big bubble keeps its round outline beside
+// a small one; negative water takes each past the wall instead, by the same shares. A wall that
+// misses the bubble's circle is no wall at all, and a shallow cut gets corners only as round as it
+// is deep, so it doesn't pull in the outline beside it.
+fn cut(l: Layer, j: u32, b: Seen, w: Warp) -> Layer {
+  let apart = length(l.delta - b.delta);
+  if (apart < 1e-6 || l.height == HIDDEN || j == l.i) {
+    return l;
+  }
+  // (Most of a bin's bubbles are nowhere near, even taken past their walls as far as the gap's
+  // range allows, which is quicker to see.)
+  let axis = (apart * apart - b.radius * b.radius + l.radius * l.radius) / (2.0 * apart);
+  if (l.radius - axis + max(-min(u.gapMin, u.gapMax), 0.0) <= 0.0) {
+    return l;
+  }
+  let share = gapOf(l.i, j) * b.radius / (l.radius + b.radius);
+  let depth = l.radius - (axis - share);
+  if (depth <= 0.0) {
+    return l;
+  }
+  // The wall: where the two powers are equal, found by its distance over its gradient, which
+  // holds as well for two bubbles found in differently bent spaces.
+  let grad = l.g - toWorld(b.delta, b.spared, w);
+  let len = max(length(grad), 1e-6);
+  let wall = Inside(
+    0.5 * (dot(b.delta, b.delta) - b.radius * b.radius - l.power) / len - share,
+    grad / len,
+  );
+  var c = l;
+  c.edge = smin(l.edge, wall, ROUNDING * min(0.3 * l.rim, depth));
+  c.shape = smin(l.shape, wall, ROUNDING * min(l.rim, 2.0 * depth));
+  return c;
+}
+
+// The layer of a bubble other than the owner (of power \`power\`, seen as \`mine\`), cut by its wall
+// with the owner, if it reaches across that wall to within \`reach\` of the pixel. Where the wall
+// cuts it, the pixel lies beyond the wall by at least a quarter of their difference in power over
+// how far apart they are (as far as the noise can stretch it), and its water besides; most are
+// further than that, and need no more.
+fn other(i: u32, pw: f32, owner: u32, mine: Seen, power: f32, w: Warp, px: f32, reach: f32)
+  -> Layer {
+  if (i == NONE || i == owner) {
+    return hidden();
+  }
+  let b = bubbleAt(i, w);
+  let apart = length(b.delta - mine.delta);
+  let share = gapOf(owner, i) * mine.radius / (b.radius + mine.radius);
+  let depth = b.radius - ((apart * apart - mine.radius * mine.radius + b.radius * b.radius)
+    / (2.0 * apart) - share);
+  if (apart > 1e-6 && depth > 0.0 && (pw - power) / (4.0 * apart) + share >= reach) {
+    return hidden();
+  }
+  let l = cut(layerOf(i, b, pw, w, px), owner, mine, w);
+  if (l.edge.d <= -reach) {
+    return hidden();
+  }
+  return l;
+}
+
+// The layers at a pixel: its owner's, the two others' of least power that reach across their
+// walls to it (three hardly ever do), and the one of a bubble floating inside another. A struct
+// and not an array, so that they stay in registers.
+struct Stack {
+  a: Layer,
+  b: Layer,
+  c: Layer,
+  d: Layer,
+}
+
+// The stack topmost first, and the layers that don't show last (a sorting network).
+fn sorted(s: Stack) -> Stack {
+  var t = s;
+  if (t.a.height < t.b.height) {
+    let x = t.a;
+    t.a = t.b;
+    t.b = x;
+  }
+  if (t.c.height < t.d.height) {
+    let x = t.c;
+    t.c = t.d;
+    t.d = x;
+  }
+  if (t.a.height < t.c.height) {
+    let x = t.a;
+    t.a = t.c;
+    t.c = x;
+  }
+  if (t.b.height < t.d.height) {
+    let x = t.b;
+    t.b = t.d;
+    t.d = x;
+  }
+  if (t.b.height < t.c.height) {
+    let x = t.b;
+    t.b = t.c;
+    t.c = x;
+  }
+  return t;
+}
+
+// How far a layer's lens bends the view of the backdrop, in the world, at the point \`shift\` from
+// the pixel (near enough to step its shape there): inwards by its slope, and where walls meet
+// (and so the gradient fades) less.
+fn bendOf(l: Layer, shift: vec2f) -> vec2f {
+  return l.refraction * slopeAt(l.shape.d + dot(l.shape.g, shift), l.rim) * l.shape.g;
+}
+
+// The view down through the layers, from the top: how likely it is that the pixel is covered as
+// supposed so far, and how far the layers that cover it bend the view of the next layer down and
+// of the backdrop. Also whether any outline is near enough to need the pixel filter.
+struct View {
+  weight: f32,
+  shift: vec2f,
+  bend: vec2f,
+  near: bool,
+}
+
+// Passes the view through a layer that covers the pixel (\`over\`) or doesn't; and if it does, how
+// far in from its outline the pixel is seen.
+fn through(l: Layer, over: bool, view: ptr<function, View>, px: f32, band: f32) -> f32 {
+  if (l.height == HIDDEN || (*view).weight < 1e-6) {
+    return -1e9;
+  }
+  let d = l.edge.d + dot(l.edge.g, (*view).shift);
+  (*view).near = (*view).near || (d > -REACH * px && d < band);
+  let covers = normalCdf(d / (EDGE_BLUR * px));
+  if (!over) {
+    (*view).weight *= 1.0 - covers;
+    return -1e9;
+  }
+  (*view).weight *= covers;
+  let bend = bendOf(l, (*view).shift);
+  (*view).bend += bend;
+  (*view).shift += u.inter * bend;
+  return d;
+}
+
+// Darkens a colour by a covering layer's outline (not by one that doesn't cover the pixel).
+fn lined(color: vec3f, d: f32, width: f32) -> vec3f {
+  if (d < -1e8) {
+    return color;
+  }
+  return darken(color, d, width);
 }
 
 // Pixels per world unit.
@@ -471,26 +686,36 @@ fn pixelsPerUnit() -> f32 {
   return min(u.resolution.x, u.resolution.y) / max(u.scale, 0.1);
 }
 
-// The colour at \`pos\` (in pixels), whose world point the warp \`w\` moves; with reflections if
-// \`mirroring\`.
-fn shade(pos: vec2f, w: Warp, mirroring: bool) -> Shaded {
+// The colour at \`pos\` (in pixels), whose world point the warp \`w\` moves.
+fn shade(pos: vec2f, w: Warp) -> Shaded {
   let unit = pixelsPerUnit();
   let px = 1.0 / unit;
   let q = w.q - u.period * floor(w.q / u.period);
   let bins = u32(u.binsPerSide);
   let bin = min(vec2u(q / u.binSize), vec2u(bins - 1u));
   let range = ranges[bin.y * bins + bin.x];
+  let lineWidth = max(u.line, px);
+  let band = 3.0 * lineWidth + 3.0 * px;
+  // How far outside its outline a layer can show: a pixel sees REACH pixels across, and the layer
+  // above bends its view of the one beneath by up to \`inter\` of its steepest bend.
+  let reach = REACH * px + u.inter * u.refraction * (1.0 + u.refractionSpread) * STEEPEST;
 
   // The bubble the point is in: the one of least power, |q − c|² − r². Overlapping bubbles meet
   // on their radical axis, a straight wall, and a small bubble pressed against a big one is
-  // flattened while the big one is barely dented. Also the nearest outline, seen from outside,
-  // and the bubble floating inside another that the point is nearest the middle of.
+  // flattened while the big one is barely dented. Also the three whose circles reach the point
+  // (within a few pixels, however the noise stretches them) of least power, the owner among
+  // them if it does, as any may reach across its wall into another; and the bubble floating
+  // inside another that the point is nearest the middle of.
   var owner = NONE;
   var power = 1e9;
   let nobody = Seen(vec2f(1e3), 0.0, 0.0, false);
   var mine = nobody;
-  var nearest = nobody;
-  var nearestIn = -1e9;
+  var f0 = NONE;
+  var f1 = NONE;
+  var f2 = NONE;
+  var p0 = 1e9;
+  var p1 = 1e9;
+  var p2 = 1e9;
   var floater = nobody;
   var floaterIn = -1e9;
   for (var k = 0u; k < range.y; k++) {
@@ -510,146 +735,121 @@ fn shade(pos: vec2f, w: Warp, mirroring: bool) -> Shaded {
       owner = i;
       mine = b;
     }
-    if (inside > nearestIn) {
-      nearestIn = inside;
-      nearest = b;
+    if (inside > -2.0 * reach && pw < p2) {
+      if (pw < p1) {
+        f2 = f1;
+        p2 = p1;
+        if (pw < p0) {
+          f1 = f0;
+          p1 = p0;
+          f0 = i;
+          p0 = pw;
+        } else {
+          f1 = i;
+          p1 = pw;
+        }
+      } else {
+        f2 = i;
+        p2 = pw;
+      }
     }
   }
 
-  let here = backdrop(pos);
-  var drop = here;
-  // How far in from its bubble's outline the point is (negative outside), in the world.
-  var outline = Inside(-1e9, vec2f(0.0));
-  if (nearestIn > -1e8) {
-    outline = circle(nearest, w);
-  }
-  let lineWidth = max(u.line, px);
-  var near = false;
-  var ghost = 0.0;
+  // Each as a layer: its circle cut by its walls. The owner's first, as it is nearly always the
+  // only one.
+  var stack = Stack(hidden(), hidden(), hidden(), hidden());
   if (owner != NONE) {
-    let radius = mine.radius;
-    // The rim's width: all of a small bubble, which makes it a dome.
-    let rim = max(min(u.rim, radius), px);
-    // Its circle; and that cut by the walls, \`edge\`, and with rounder corners, \`shape\`, for the
-    // lens.
-    let own = circle(mine, w);
-    var shape = own;
-    var edge = own;
-    // The gradient of the bubble's power, halved and negated, in the world.
-    let mineG = toWorld(mine.delta, mine.spared, w);
-
-    // A big rim mirrors what lies beyond it, squeezed: what lies beyond its circle shows MIRROR
-    // times nearer to it, in the rim's outer part, so the point \`d\` in from the circle shows the
-    // point \`away\` from here, MIRROR times as far out past it. Of what is there, the big neighbour
-    // it is deepest in (or nearest) shows, which the walls' loop finds.
-    let d = max(own.d, 0.0);
-    let reach = d / (MIRROR_DEPTH * rim);
-    let mirrors = mirroring && mine.spared == 0.0 && u.reflection > 0.0 && reach < 1.0;
-    let away = -own.g * d * (1.0 + MIRROR);
-    // A big bubble's space moves as the bent world does.
-    let bent = w.dx * away.x + w.dy * away.y;
-    var there = nobody;
-    var thereIn = -1e9;
-
+    stack.a = layerOf(owner, mine, power, w, px);
+    for (var k = 0u; k < range.y; k++) {
+      let i = indices[range.x + k];
+      let b = bubbleAt(i, w);
+      if (!b.inside) {
+        stack.a = cut(stack.a, i, b, w);
+      }
+    }
+  }
+  // Then the others; most are cut away by their wall with the owner alone, and need no more.
+  var o1 = f0;
+  var q1 = p0;
+  var o2 = f1;
+  var q2 = p1;
+  if (f0 == owner) {
+    o1 = f1;
+    q1 = p1;
+    o2 = f2;
+    q2 = p2;
+  } else if (f1 == owner) {
+    o2 = f2;
+    q2 = p2;
+  }
+  stack.b = other(o1, q1, owner, mine, power, w, px, reach);
+  stack.c = other(o2, q2, owner, mine, power, w, px, reach);
+  if (stack.b.height != HIDDEN || stack.c.height != HIDDEN) {
     for (var k = 0u; k < range.y; k++) {
       let i = indices[range.x + k];
       if (i == owner) {
         continue;
       }
       let b = bubbleAt(i, w);
-      if (b.inside) {
-        continue;
+      if (!b.inside) {
+        stack.b = cut(stack.b, i, b, w);
+        stack.c = cut(stack.c, i, b, w);
       }
-      if (mirrors && b.spared == 0.0) {
-        let moved = b.delta - bent;
-        let inside = b.radius - length(moved);
-        if (inside > thereIn) {
-          thereIn = inside;
-          there = Seen(moved, b.radius, 0.0, false);
-        }
-      }
-      let between = mine.delta - b.delta;
-      let apart = length(between);
-      if (apart < 1e-6) {
-        continue;
-      }
-      // How deep the wall shared with bubble i cuts into this bubble's circle, less this
-      // bubble's share of the water between them: the smaller bubble gives way, so a big one
-      // keeps its round outline beside a small one. One that misses it is no wall at all, and a
-      // shallow cut gets corners only as round as it is deep, so it doesn't pull in the outline
-      // beside it.
-      let share = u.gap * b.radius / (radius + b.radius);
-      let depth = radius - ((apart * apart - b.radius * b.radius + radius * radius) / (2.0 * apart)
-        - share);
-      if (depth <= 0.0) {
-        continue;
-      }
-      // The wall: where the two powers are equal, found by its distance over its gradient,
-      // which holds as well for two bubbles found in differently bent spaces.
-      let grad = mineG - toWorld(b.delta, b.spared, w);
-      let len = max(length(grad), 1e-6);
-      let wall = Inside(
-        0.5 * (dot(b.delta, b.delta) - b.radius * b.radius - power) / len - share,
-        grad / len,
-      );
-      edge = smin(edge, wall, ROUNDING * min(0.3 * rim, depth));
-      shape = smin(shape, wall, ROUNDING * min(rim, 2.0 * depth));
-    }
-    // Outside every bubble, the nearest outline may be another's.
-    if (power < 0.0) {
-      outline = edge;
-    }
-
-    if (outline.d > -4.0 * px) {
-      // The lens: its slope bends the view inwards; where walls meet (and so the gradient fades)
-      // it flattens.
-      let bend = slopeAt(shape.d, rim) * shape.g;
-      drop = backdrop(pos + u.refraction * bend * unit);
-
-      // The mirrored neighbour: what shows of it is its dark edge, a faint second outline that
-      // parts from this one where the two circles cross (where the wall between them ends) and
-      // curves away inside the rim as their outlines part outside it. Its body and the water
-      // round it are both the backdrop, and look alike. Along the wall the circle lies beyond the
-      // outline, and the reflection deep inside the neighbour.
-      if (mirrors && thereIn > -1e8) {
-        let them = circle(there, w);
-        // Lengths out there show MIRROR times shorter here, but the line keeps its width, as the
-        // rim's curve spreads it, and its edge is blurred by GHOST_BLUR pixels here, as it gets
-        // no pixel filter.
-        let along = max(them.d, 0.0) / (MIRROR * lineWidth);
-        let line = clamp(u.outline * exp(-along * along), 0.0, 1.0)
-          * normalCdf(them.d / (GHOST_BLUR * MIRROR * px));
-        let fresnel = 1.0 - smoothstep(0.0, 1.0, reach);
-        // An edge that runs alongside this rim, as two bubbles' do where they touch, shows as a
-        // long, even arc; one that leaves at a steep angle, as at the end of a wall, would show
-        // only as a short tick, which reads as a crack, so it fades.
-        let alongside = smoothstep(0.5, 0.95, -dot(them.g, own.g));
-        ghost = u.reflection * fresnel * alongside * line;
-      }
-
-      // A bubble floating inside this one: its own lens, seen through this one's.
-      if (floaterIn > -1e8) {
-        let f = circle(floater, w);
-        if (f.d > -4.0 * px) {
-          let fRim = max(min(u.rim, floater.radius), px);
-          let seen = darken(
-            backdrop(pos + u.refraction * (bend + slopeAt(f.d, fRim) * f.g) * unit),
-            f.d,
-            lineWidth,
-          );
-          drop = mix(drop, seen, normalCdf(f.d / (EDGE_BLUR * px)));
-          near = f.d < 3.0 * lineWidth + 3.0 * px;
-        }
-      }
-
-      drop = darken(drop, outline.d, lineWidth);
     }
   }
+  // A bubble floating inside another: its own lens, over its host's (it keeps clear of the
+  // others).
+  if (floaterIn > -1e8) {
+    let f = circle(floater, w);
+    if (f.d > -REACH * px) {
+      stack.d = Layer(
+        NONE, floater.delta, floater.radius, 0.0, vec2f(0.0), f, f,
+        max(min(u.rim, floater.radius), px), u.refraction, 2.0,
+      );
+    }
+  }
+  if (stack.a.edge.d <= -reach) {
+    stack.a.height = HIDDEN;
+  }
+  if (stack.b.edge.d <= -reach) {
+    stack.b.height = HIDDEN;
+  }
+  if (stack.c.edge.d <= -reach) {
+    stack.c.height = HIDDEN;
+  }
+  if (stack.b.height != HIDDEN || stack.c.height != HIDDEN || stack.d.height != HIDDEN) {
+    stack = sorted(stack);
+  }
+  var shown = 0u;
+  shown += select(0u, 1u, stack.a.height != HIDDEN);
+  shown += select(0u, 1u, stack.b.height != HIDDEN);
+  shown += select(0u, 1u, stack.c.height != HIDDEN);
+  shown += select(0u, 1u, stack.d.height != HIDDEN);
 
-  let cover = normalCdf(outline.d / (EDGE_BLUR * px));
-  let color = mix(here, drop, cover);
-  near = near || (outline.d > -4.0 * px && outline.d < 3.0 * lineWidth + 3.0 * px);
-  return Shaded(color, near, ghost * cover);
+  // Seen from above, each layer bends the view of all beneath it: of the backdrop by all of its
+  // bend, and of the layers between, which lie only a little below it, by \`inter\` of it, so their
+  // outlines show through it, bent. Each layer either covers the point or not (or, along its
+  // outline, partly), and what is seen beneath it differs as it does: so every way the layers
+  // can cover it is weighed by how likely it is, of which near every point only one counts.
+  var color = vec3f(0.0);
+  var near = false;
+  for (var covering = 0u; covering < (1u << shown); covering++) {
+    var view = View(1.0, vec2f(0.0), vec2f(0.0), false);
+    let la = through(stack.a, (covering & 1u) != 0u, &view, px, band);
+    let lb = through(stack.b, (covering & 2u) != 0u, &view, px, band);
+    let lc = through(stack.c, (covering & 4u) != 0u, &view, px, band);
+    let ld = through(stack.d, (covering & 8u) != 0u, &view, px, band);
+    near = near || view.near;
+    if (view.weight < 1e-6) {
+      continue;
+    }
+    // The backdrop, with the dark lines of the layers that cover it, the upper over the lower.
+    let seen = lined(lined(lined(lined(
+      backdrop(pos + view.bend * unit), ld, lineWidth), lc, lineWidth), lb, lineWidth), la,
+      lineWidth);
+    color += view.weight * seen;
+  }
+  return Shaded(color, near);
 }
 
 @fragment
@@ -659,7 +859,7 @@ fn fs(@builtin(position) position: vec4f) -> @location(0) vec4f {
   let w = warp(world - u.period * floor(world / u.period));
   // Away from outlines everything is smooth and one sample is the filtered colour; near them,
   // the filter's every tap.
-  let centre = shade(position.xy, w, true);
+  let centre = shade(position.xy, w);
   var color = centre.color;
   if (centre.near) {
     var taps = TAPS;
@@ -670,12 +870,10 @@ fn fs(@builtin(position) position: vec4f) -> @location(0) vec4f {
       let o = FILTER_SPREAD * taps[k];
       let shift = (w.dx * o.x + w.dy * o.y) * px;
       let tap = Warp(w.q + shift, w.moved + shift - o * px, w.dx, w.dy);
-      color += shade(position.xy + o, tap, false).color;
+      color += shade(position.xy + o, tap).color;
     }
     color /= ${TAPS.length}.0;
   }
-  // A reflected outline: the darkening of an outline (see \`darken\`), as much as it shows.
-  color = mix(color, color * color * 0.12, centre.ghost);
   if (u.grain > 0.0) {
     var lab = linearToOklab(color);
     lab.x += u.grain * GRAIN * grainAt(position.xy);
@@ -780,8 +978,10 @@ export class GlassBubbles implements ShaderRenderer<GlassBubblesSettings> {
       refraction,
       rim,
       smoothing,
-      reflection,
-      gap,
+      refractionSpread,
+      interRefraction,
+      gapMin,
+      gapMax,
       line,
       outline,
       grain,
@@ -796,21 +996,18 @@ export class GlassBubbles implements ShaderRenderer<GlassBubblesSettings> {
       this.#binned = "";
     }
     // A bin must hold every bubble whose walls can shape a lens there: within two rims of its
-    // outline, or for a small bubble, whose walls cut no deeper than it is wide, within a few of
-    // its radii, and further by as much as the noise can stretch it, since it is spared most of
-    // that. And every big one that a big rim there can mirror, as far off as the noise stretches
-    // the reflection's reach.
+    // outline (which water, or an overlap, may move by as much as the gap's range reaches either
+    // way), or for a small bubble, whose walls cut no deeper than it is wide, within a few of its
+    // radii, and further by as much as the noise can stretch it, since it is spared most of that.
+    const gap = Math.max(Math.abs(gapMin), Math.abs(gapMax));
     const stretch = Math.max(noise, 0) * NOISE_STRETCH;
-    const mirrored = (1 + MIRROR) * MIRROR_DEPTH * (1 + stretch) * rim;
     const binned = JSON.stringify([this.#packed, drift, rim, gap, line, stretch]);
     if (binned !== this.#binned) {
-      const walls = (r: number) => Math.min(2 * rim, 5 * r + 2 * gap);
       this.#upload(
         binBubbles(
           this.#bubbles,
           drift,
-          (b) =>
-            gap + line + (b.big ? Math.max(walls(b.r), mirrored) : walls(b.r) + stretch * b.r),
+          (b) => gap + line + Math.min(2 * rim, 5 * b.r + 2 * gap) + (b.big ? 0 : stretch * b.r),
         ),
       );
       this.#binned = binned;
@@ -823,11 +1020,13 @@ export class GlassBubbles implements ShaderRenderer<GlassBubblesSettings> {
       refraction,
       rim,
       smoothing: Math.min(Math.max(smoothing, 0), 1),
-      reflection: Math.min(Math.max(reflection, 0), 1),
+      refractionSpread: Math.min(Math.max(refractionSpread, 0), 1),
+      inter: Math.max(interRefraction, 0) * INTER_DEPTH,
       noiseCells,
       noiseAmp: Math.max(noise, 0) * NOISE_AMP * (PERIOD / noiseCells),
       seed: Math.abs(Math.round(seed)) % 65536,
-      gap,
+      gapMin,
+      gapMax,
       line,
       outline,
       grain: Math.max(grain, 0),
