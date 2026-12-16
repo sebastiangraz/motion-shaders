@@ -1,12 +1,20 @@
 // Glass bubbles: its WGSL and renderer, drawn with src/gpu. ./index.ts makes it one of the page's
 // shaders.
 //
-// Each Voronoi cell holds a bubble: a circle around the cell's point, sized from the cell (so
-// neighbours touch and, when large, press flat against each other into foam). Each is shaded as a
-// tinted glass dome over the background, with a bright film round its outline, light gathered on
-// its far side and a specular glint. Each cell's point sits at a fixed anchor and orbits it a
-// whole number of times per cycle, so every frame is a function of the phase alone and the
-// cycle's last frame leads straight back into its first.
+// Clear oil drops floating on water over a lit backdrop, the backdrop being the settings' gradient.
+// The drops have no colour of their own: everything in them is the backdrop, seen through them.
+// - ./pack.ts lays the drops out; the shader finds which one a pixel is in (the one of least
+//   power, so drops that overlap meet on a flat wall, as pressed drops do) and how far it is
+//   from that drop's outline.
+// - A drop is a lens. A big one is a flat pancake with a curved rim `rim` wide: its middle shows
+//   the backdrop as it is, and its rim bends the view inwards, so a top edge shows what lies
+//   below it and a bottom edge what lies above. A small one is all rim, a dome, and shows the
+//   backdrop upside down.
+// - Where the oil meets the water the light is bent away: a thin dark line on the outline.
+//   Just outside it, the water's meniscus gathers light: a bright fringe, which fills the narrow
+//   gaps between pressed drops.
+// Each drop orbits its place a whole number of times per cycle, so every frame is a function of
+// the phase alone and the cycle's last frame leads straight back into its first.
 import {
   clearTarget,
   defineStruct,
@@ -14,244 +22,427 @@ import {
   UniformBuffer,
   type Target,
 } from "../../gpu/index.ts";
-import { ColorProbes } from "../colors.ts";
+import { ColorProbes, type RGBA } from "../colors.ts";
 import type { ShaderRenderer } from "../types.ts";
 import type { GlassBubblesSettings } from "./index.ts";
+import {
+  BIN_SIZE,
+  BINS_PER_SIDE,
+  binBubbles,
+  packBubbles,
+  PERIOD,
+  type Bubble,
+} from "./pack.ts";
+
+/** The most gradient stops. */
+export const MAX_STOPS = 6;
 
 const PARAM_FIELDS = {
   resolution: "vec2f",
   /** The phase of the cycle, 0–1 (never 1: it wraps to 0). */
   time: "f32",
+  /** Big bubbles across the shorter side. */
   scale: "f32",
-  // sRGB channels and straight alpha, 0–1.
-  tint: "vec4f",
-  highlight: "vec4f",
-  background: "vec4f",
-  size: "f32",
-  rimWidth: "f32",
-  drift: "f32",
+  /** Linear: the frame's centre, in pixels. Radial: the gradient's centre. */
+  gradientOrigin: "vec2f",
+  /** Linear: the gradient's direction over its length, per pixel. Radial: (1 / its radius, 0). */
+  gradientAxis: "vec2f",
+  radial: "f32",
+  stopCount: "f32",
+  /** Where in the world the frame's centre is. */
+  view: "vec2f",
+  // Each stop's colour in Oklab, and its position along the gradient (0–1), in order.
+  stop0: "vec4f",
+  stop1: "vec4f",
+  stop2: "vec4f",
+  stop3: "vec4f",
+  stop4: "vec4f",
+  stop5: "vec4f",
+  // Lengths are in world units: the big bubbles' spacing.
+  period: "f32",
+  binSize: "f32",
+  binsPerSide: "f32",
+  refraction: "f32",
+  rim: "f32",
+  gap: "f32",
+  line: "f32",
+  outline: "f32",
+  glow: "f32",
+  glowWidth: "f32",
 } as const;
 
 const Params = defineStruct("Params", PARAM_FIELDS);
 
+// The fringe fades over this many glowWidths; bins reach this far past each bubble's outline.
+const GLOW_REACH = 5;
+
 const FRAGMENT = /* wgsl */ `
 ${Params.wgsl}
 @group(0) @binding(0) var<uniform> u: Params;
+// Two vec4s per bubble: (x, y, radius, orbit radius) at rest, and (orbit phase, turns, 0, 0).
+@group(0) @binding(1) var<storage, read> bubbles: array<vec4f>;
+// Per bin: where its bubbles start in \`indices\`, and how many there are.
+@group(0) @binding(2) var<storage, read> ranges: array<vec2u>;
+@group(0) @binding(3) var<storage, read> indices: array<u32>;
 
 const TAU = 6.28318530718;
-// Where the light comes from: the upper left (y points down the screen) and towards the viewer.
-const LIGHT = vec3f(-0.45, -0.55, 0.7);
-const GLINT = 0.9;
+const NONE = 0xffffffffu;
+// The sine of the angle at which the oil's surface meets the water (about 56°): the steepest its
+// rim gets.
+const CONTACT_SIN = 0.83;
 
-// PCG3D (Jarzynski and Olano, 2020): three well-mixed u32s from three.
-fn pcg3d(seed: vec3u) -> vec3u {
-  var v = seed * 1664525u + 1013904223u;
-  v.x += v.y * v.z;
-  v.y += v.z * v.x;
-  v.z += v.x * v.y;
-  v ^= v >> vec3u(16u);
-  v.x += v.y * v.z;
-  v.y += v.z * v.x;
-  v.z += v.x * v.y;
-  return v;
+fn linearToSrgb(c: vec3f) -> vec3f {
+  let lo = c * 12.92;
+  let hi = 1.055 * pow(c, vec3f(1.0 / 2.4)) - 0.055;
+  return mix(lo, hi, step(vec3f(0.0031308), c));
 }
 
-// The random bits of the cell whose corner is at \`cell\` (whole numbers, possibly negative).
-fn cellHash(cell: vec2f) -> vec3u {
-  return pcg3d(vec3u(bitcast<vec2u>(vec2i(cell)), 0x2545F491u));
+fn oklabToLinear(lab: vec3f) -> vec3f {
+  let l_ = lab.x + 0.3963377774 * lab.y + 0.2158037573 * lab.z;
+  let m_ = lab.x - 0.1055613458 * lab.y - 0.0638541728 * lab.z;
+  let s_ = lab.x - 0.0894811769 * lab.y - 1.2914855480 * lab.z;
+  let lms = vec3f(l_ * l_ * l_, m_ * m_ * m_, s_ * s_ * s_);
+  let invM = mat3x3f(
+    4.0767416621, -1.2684380046, -0.0041960863,
+    -3.3077115913, 2.6097574011, -0.7034186147,
+    0.2309699292, -0.3413193965, 1.7076147010
+  );
+  return invM * lms;
 }
 
-// A cell's point at u.time, in the cell's own coordinates. It orbits an anchor, turning a whole
-// number of times (±1 or ±2) per cycle, so it is back where it started when the cycle ends. The
-// anchor's jitter and the orbit's radius together stay within half a cell, so the point never
-// leaves its cell (or even reaches its corners) and the usual 3 × 3 search below finds the
-// nearest one.
-fn cellPoint(h: vec3u) -> vec2f {
-  let drift = clamp(u.drift, 0.0, 0.5);
-  let jitter = vec2f(h.xy >> vec2u(8u)) / 16777216.0 - 0.5;
-  let anchor = 0.5 + jitter * (1.0 - 2.0 * drift);
-  let turns = select(-1.0, 1.0, (h.z & 1u) == 1u) * f32(1u + ((h.z >> 1u) & 1u));
-  let radius = drift * (0.6 + 0.4 * f32((h.z >> 2u) & 255u) / 255.0);
-  let angle = TAU * (f32(h.z >> 16u) / 65536.0 + turns * u.time);
-  return anchor + radius * vec2f(cos(angle), sin(angle));
+// The backdrop at a pixel (which may lie outside the frame): the gradient, mixed in Oklab, as
+// linear sRGB.
+fn backdrop(px: vec2f) -> vec3f {
+  let rel = px - u.gradientOrigin;
+  let t = select(dot(rel, u.gradientAxis) + 0.5, length(rel) * u.gradientAxis.x, u.radial > 0.5);
+  var stops = array<vec4f, 6>(u.stop0, u.stop1, u.stop2, u.stop3, u.stop4, u.stop5);
+  let count = u32(u.stopCount);
+  var lab = stops[0].xyz;
+  for (var i = 1u; i < count; i++) {
+    let a = stops[i - 1u];
+    let b = stops[i];
+    if (t > a.w) {
+      lab = mix(a.xyz, b.xyz, clamp((t - a.w) / max(b.w - a.w, 1e-6), 0.0, 1.0));
+    }
+  }
+  return max(oklabToLinear(lab), vec3f(0.0));
 }
 
-struct Cell {
-  // Distance from the pixel to the nearest wall of its cell, in cells.
-  edge: f32,
-  // From the pixel to the cell's point.
-  offset: vec2f,
-  // Distance from the cell's point to its nearest wall: the same for every pixel of the cell.
+struct Seen {
+  // From the pixel to the bubble's centre, the short way round the world.
+  delta: vec2f,
   radius: f32,
-  hash: vec3u,
 }
 
-// Which cell p is in, and how far it is from that cell's walls (Inigo Quilez's two passes).
-fn voronoi(p: vec2f) -> Cell {
-  let base = floor(p);
-  let f = p - base;
-
-  var best = 8.0;
-  var near = vec2f(0.0);
-  var nearCell = vec2f(0.0);
-  var nearHash = vec3u(0u);
-  for (var j = -1; j <= 1; j++) {
-    for (var i = -1; i <= 1; i++) {
-      let g = vec2f(f32(i), f32(j));
-      let h = cellHash(base + g);
-      let r = g + cellPoint(h) - f;
-      let d = dot(r, r);
-      if (d < best) {
-        best = d;
-        near = r;
-        nearCell = g;
-        nearHash = h;
-      }
-    }
-  }
-
-  // The distance to each neighbour's bisector; the nearest is the wall. The cells searched are
-  // the same for every pixel of the cell (they are placed around its point's cell), so the
-  // nearest neighbour, and with it the cell's radius, is too.
-  var edge = 8.0;
-  var neighbour = 64.0;
-  for (var j = -2; j <= 2; j++) {
-    for (var i = -2; i <= 2; i++) {
-      let g = nearCell + vec2f(f32(i), f32(j));
-      let r = g + cellPoint(cellHash(base + g)) - f;
-      let toR = r - near;
-      let apart = dot(toR, toR);
-      if (apart > 1e-5) {
-        edge = min(edge, dot(0.5 * (near + r), normalize(toR)));
-        neighbour = min(neighbour, apart);
-      }
-    }
-  }
-  return Cell(edge, near, 0.5 * sqrt(neighbour), nearHash);
+// Bubble i at u.time, as seen from p.
+fn bubbleAt(i: u32, p: vec2f) -> Seen {
+  let rest = bubbles[2u * i];
+  let motion = bubbles[2u * i + 1u];
+  let angle = TAU * (motion.x + motion.y * u.time);
+  let centre = rest.xy + rest.w * vec2f(cos(angle), sin(angle));
+  var delta = centre - p;
+  delta -= u.period * round(delta / u.period);
+  return Seen(delta, rest.z);
 }
 
-// \`rgb\` at coverage \`a\` laid over the premultiplied \`under\`; premultiplied.
-fn over(under: vec4f, rgb: vec3f, a: f32) -> vec4f {
-  let k = clamp(a, 0.0, 1.0);
-  return vec4f(rgb * k, k) + under * (1.0 - k);
+// A distance inside a shape, and its gradient (which points further in).
+struct Inside {
+  d: f32,
+  g: vec2f,
+}
+
+// Polynomial smooth minimum of two distances (Inigo Quilez), rounding where they meet over k;
+// its gradient is exact.
+fn smin(a: Inside, b: Inside, k: f32) -> Inside {
+  let h = clamp(0.5 + 0.5 * (b.d - a.d) / k, 0.0, 1.0);
+  return Inside(mix(b.d, a.d, h) - k * h * (1.0 - h), mix(b.g, a.g, h));
+}
+
+fn sminValue(a: f32, b: f32, k: f32) -> f32 {
+  let h = clamp(0.5 + 0.5 * (b - a) / k, 0.0, 1.0);
+  return mix(b, a, h) - k * h * (1.0 - h);
+}
+
+// Interleaved gradient noise (Jimenez): spreads the last bit of 8-bit output so the gradients
+// don't band.
+fn dither(px: vec2f) -> f32 {
+  return fract(52.9829189 * fract(dot(px, vec2f(0.06711056, 0.00583715)))) - 0.5;
 }
 
 @fragment
 fn fs(@builtin(position) position: vec4f) -> @location(0) vec4f {
-  // \`scale\` cells across the shorter side, centred, so the cells keep their shape at any aspect.
   let side = min(u.resolution.x, u.resolution.y);
-  let scale = max(u.scale, 0.5);
-  let p = (position.xy - 0.5 * u.resolution) / side * scale;
-  // One pixel, in cells: the outlines' antialiasing.
-  let px = scale / side;
-  let c = voronoi(p);
+  // Pixels per world unit, and a pixel in world units.
+  let unit = side / max(u.scale, 0.1);
+  let px = 1.0 / unit;
+  let world = u.view + (position.xy - 0.5 * u.resolution) * px;
+  let p = world - u.period * floor(world / u.period);
+  let bins = u32(u.binsPerSide);
+  let bin = min(vec2u(p / u.binSize), vec2u(bins - 1u));
+  let range = ranges[bin.y * bins + bin.x];
 
-  // The bubble: a circle round the cell's point, \`size\` times the cell's radius, flattened by the
-  // cell's walls where it presses against a neighbour. \`inside\` is the distance in from its
-  // outline (negative outside it, where the background shows).
-  let radial = length(c.offset);
-  let bubble = max(c.radius * u.size, 1e-5);
-  let inside = min(bubble - radial, c.edge);
-  let coverage = clamp(inside / px + 0.5, 0.0, 1.0);
+  // The bubble the pixel is in: the one of least power, |p − c|² − r². Overlapping bubbles meet on
+  // their radical axis, a straight wall, and a small bubble pressed against a big one is
+  // flattened while the big one is barely dented. Also the distance to the nearest outline.
+  var owner = NONE;
+  var power = 1e9;
+  var mine = Seen(vec2f(1e3), 0.0);
+  var nearest = 1e9;
+  for (var k = 0u; k < range.y; k++) {
+    let i = indices[range.x + k];
+    let b = bubbleAt(i, p);
+    let pw = dot(b.delta, b.delta) - b.radius * b.radius;
+    if (pw < power) {
+      power = pw;
+      owner = i;
+      mine = b;
+    }
+    nearest = min(nearest, length(b.delta) - b.radius);
+  }
 
-  // The bubble as a glass dome: s runs from 0 at its point to 1 at its circle.
-  let s = min(radial / bubble, 1.0);
-  let outward = -c.offset / max(radial, 1e-5);
-  let n = vec3f(outward * s, sqrt(max(1.0 - s * s, 0.0)));
-  let light = normalize(LIGHT);
-  let halfway = normalize(light + vec3f(0.0, 0.0, 1.0));
-  let lambert = max(dot(n, light), 0.0);
-  let edgeOn = (1.0 - n.z) * (1.0 - n.z);
-  // A little brightness variation from bubble to bubble.
-  let shade = 0.88 + 0.24 * f32(c.hash.y & 255u) / 255.0;
+  let here = backdrop(position.xy);
+  var drop = here;
+  // How far in from its bubble's outline the pixel is (negative outside); \`shape\` is the same
+  // with rounder corners, for the lens.
+  var outline = -nearest;
+  if (owner != NONE) {
+    let radius = mine.radius;
+    let toCentre = length(mine.delta);
+    // The rim's width: all of a small bubble, which makes it a dome.
+    let rim = max(min(u.rim, radius), px);
+    var shape = Inside(radius - toCentre, mine.delta / max(toCentre, 1e-6));
+    outline = shape.d;
+    for (var k = 0u; k < range.y; k++) {
+      let i = indices[range.x + k];
+      if (i == owner) {
+        continue;
+      }
+      let b = bubbleAt(i, p);
+      let between = mine.delta - b.delta;
+      let apart = length(between);
+      if (apart < 1e-6) {
+        continue;
+      }
+      // The wall shared with bubble i, less this bubble's share of the water between them: the
+      // smaller bubble gives way, so a big one keeps its round outline beside a small one.
+      let share = u.gap * b.radius / (radius + b.radius);
+      let wall = (dot(b.delta, b.delta) - b.radius * b.radius - power) / (2.0 * apart) - share;
+      // How deep the wall cuts into this bubble's circle. One that misses it is no wall at all,
+      // and a shallow cut gets corners only as round as it is deep, so it doesn't pull in the
+      // outline beside it.
+      let depth = radius - ((apart * apart - b.radius * b.radius + radius * radius) / (2.0 * apart)
+        - share);
+      if (depth <= 0.0) {
+        continue;
+      }
+      outline = sminValue(outline, wall, min(0.3 * rim, depth));
+      shape = smin(shape, Inside(wall, between / apart), min(rim, 2.0 * depth));
+    }
+    // Outside every bubble, the nearest outline may be another's.
+    if (power >= 0.0) {
+      outline = -nearest;
+    }
 
-  let bg = u.background;
-  var color = vec4f(bg.rgb * bg.a, bg.a);
+    if (outline > -px) {
+      // The lens: flat inside the rim, then curving down to the outline, where it is steepest.
+      // Its slope bends the view inwards; where walls meet (and so the gradient fades) it flattens.
+      let s = (1.0 - clamp(shape.d / rim, 0.0, 1.0)) * CONTACT_SIN;
+      let slope = s / sqrt(1.0 - s * s);
+      drop = backdrop(position.xy + u.refraction * slope * shape.g * unit);
 
-  // Tinted glass: clear face-on, denser where it is seen edge-on.
-  let body = clamp(u.tint.rgb * shade * (0.7 + 0.45 * lambert), vec3f(0.0), vec3f(1.0));
-  color = over(color, body, coverage * u.tint.a * mix(0.3, 0.85, edgeOn));
+      // The dark line on the outline, deeper and more saturated than what it darkens: full
+      // strength for most of its width, then fading.
+      let lineWidth = max(u.line, px);
+      let along = max(outline, 0.0) / lineWidth;
+      let edge = exp(-along * along);
+      drop = mix(drop, drop * drop * 0.12, clamp(u.outline * edge, 0.0, 1.0));
+    }
+  }
 
-  // Light that passed through the bubble, gathered on its side away from the light.
-  let away = max(dot(n.xy, -normalize(light.xy)), 0.0);
-  let caustic = 0.45 * away * away * (1.0 - smoothstep(0.8, 1.0, s));
-  color = over(color, u.highlight.rgb, coverage * u.highlight.a * caustic);
+  // The meniscus' bright fringe just outside every outline, and the gaps between pressed drops.
+  let away = max(-outline, 0.0);
+  let fringe = u.glow * exp(-away / max(u.glowWidth, px));
+  let water = here * (1.0 + 1.5 * fringe) + 0.02 * fringe;
+  let color = mix(water, drop, clamp(outline / px + 0.5, 0.0, 1.0));
 
-  // The bright film round the outline.
-  let film = 1.0 - smoothstep(0.0, max(u.rimWidth, 0.0) + px, inside);
-  color = over(color, u.highlight.rgb, coverage * u.highlight.a * film * film);
-
-  // The glint.
-  let glint = GLINT * pow(max(dot(n, halfway), 0.0), 48.0);
-  color = over(color, u.highlight.rgb, coverage * u.highlight.a * glint);
-
-  // Premultiplied, as the canvas (alphaMode "premultiplied") expects; opaque over an opaque
-  // background.
-  return color;
+  let rgb = linearToSrgb(clamp(color, vec3f(0.0), vec3f(1.0))) + dither(position.xy) / 255.0;
+  return vec4f(rgb, 1.0);
 }
 `;
 
-const COLOR_KEYS = ["tint", "highlight", "background"] as const;
+const STOP_KEYS = Array.from(
+  { length: MAX_STOPS },
+  (_, i) => `stop${i}` as const,
+);
+type StopKey = (typeof STOP_KEYS)[number];
+
+// sRGB (0–1) to Oklab (Björn Ottosson).
+const toOklab = ([r, g, b]: RGBA): [number, number, number] => {
+  const lin = (c: number) =>
+    c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+  const [lr, lg, lb] = [lin(r), lin(g), lin(b)];
+  const l = Math.cbrt(0.4122214708 * lr + 0.5363325363 * lg + 0.0514459929 * lb);
+  const m = Math.cbrt(0.2119034982 * lr + 0.6806995451 * lg + 0.1073969566 * lb);
+  const s = Math.cbrt(0.0883024619 * lr + 0.2817188376 * lg + 0.6299787005 * lb);
+  return [
+    0.2104542553 * l + 0.793617785 * m - 0.0040720468 * s,
+    1.9779984951 * l - 2.428592205 * m + 0.4505937099 * s,
+    0.0259040371 * l + 0.7827717662 * m - 0.808675766 * s,
+  ];
+};
 
 /** Draws the glass bubbles into any target; one instance per device. */
 export class GlassBubbles implements ShaderRenderer<GlassBubblesSettings> {
+  readonly #device: GPUDevice;
   readonly #uniforms: UniformBuffer<typeof PARAM_FIELDS>;
   readonly #pass: FullscreenPass;
-  readonly #bindGroup: GPUBindGroup;
-  // The browser parses each colour setting (any CSS colour) into a probe's computed style.
-  readonly #probes = new ColorProbes(COLOR_KEYS);
+  readonly #layout: GPUBindGroupLayout;
+  #bindGroup: GPUBindGroup | null = null;
+  #storage: GPUBuffer[] = [];
+  // The browser parses each stop's colour (any CSS colour) into a probe's computed style.
+  readonly #probes = new ColorProbes(STOP_KEYS);
+  #settings: GlassBubblesSettings | null = null;
+  #bubbles: Bubble[] = [];
+  #packed = "";
+  #binned = "";
 
   constructor(device: GPUDevice) {
     const label = "glass bubbles";
-    const layout = device.createBindGroupLayout({
+    this.#device = device;
+    const storage = { type: "read-only-storage" } as const;
+    this.#layout = device.createBindGroupLayout({
       label,
       entries: [
-        {
-          binding: 0,
-          visibility: GPUShaderStage.FRAGMENT,
-          buffer: { type: "uniform" },
-        },
+        { binding: 0, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "uniform" } },
+        { binding: 1, visibility: GPUShaderStage.FRAGMENT, buffer: storage },
+        { binding: 2, visibility: GPUShaderStage.FRAGMENT, buffer: storage },
+        { binding: 3, visibility: GPUShaderStage.FRAGMENT, buffer: storage },
       ],
     });
     this.#uniforms = new UniformBuffer(device, Params, label);
+    this.#uniforms.set({
+      period: PERIOD,
+      binSize: BIN_SIZE,
+      binsPerSide: BINS_PER_SIDE,
+      view: [PERIOD / 2, PERIOD / 2],
+    });
     this.#pass = new FullscreenPass(device, {
       label,
       code: FRAGMENT,
-      bindGroupLayouts: [layout],
-    });
-    this.#bindGroup = device.createBindGroup({
-      label,
-      layout,
-      entries: [{ binding: 0, resource: { buffer: this.#uniforms.buffer } }],
+      bindGroupLayouts: [this.#layout],
     });
   }
 
   update(settings: GlassBubblesSettings) {
-    const { scale, size, rimWidth, drift } = settings;
-    this.#uniforms.set({ scale, size, rimWidth, drift });
-    this.#probes.set(settings);
+    this.#settings = settings;
+    const { scale, size, fill, seed, drift, refraction, rim, gap, line, outline, glow, glowWidth } =
+      settings;
+
+    // Lay the bubbles out again only when their layout changes, and bin them again only when
+    // what a bin must reach does.
+    const packed = JSON.stringify([size, fill, seed]);
+    if (packed !== this.#packed) {
+      this.#bubbles = packBubbles({ size, fill, seed });
+      this.#packed = packed;
+      this.#binned = "";
+    }
+    // A bin must hold every bubble whose fringe can reach it, or whose walls can shape a lens
+    // there: within two rims of its outline, or for a small bubble, whose walls cut no deeper
+    // than it is wide, within a few of its radii.
+    const margin = GLOW_REACH * glowWidth + gap + line;
+    const binned = JSON.stringify([this.#packed, drift, rim, gap, margin]);
+    if (binned !== this.#binned) {
+      this.#upload(
+        binBubbles(this.#bubbles, drift, (r) => margin + Math.min(2 * rim, 5 * r + 2 * gap)),
+      );
+      this.#binned = binned;
+    }
+
+    this.#uniforms.set({ scale, refraction, rim, gap, line, outline, glow, glowWidth });
+    this.#probes.set(
+      Object.fromEntries(
+        STOP_KEYS.map((key, i) => [key, settings.stops[i]?.color ?? "transparent"]),
+      ) as Record<StopKey, string>,
+    );
+  }
+
+  #upload({ bubbles, ranges, indices }: ReturnType<typeof binBubbles>) {
+    for (const buffer of this.#storage) buffer.destroy();
+    this.#storage = [bubbles, ranges, indices].map((data, i) => {
+      const buffer = this.#device.createBuffer({
+        label: `glass bubbles ${["bubbles", "bins", "indices"][i]}`,
+        // Storage bindings can't be empty.
+        size: Math.max(data.byteLength, 16),
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+      });
+      this.#device.queue.writeBuffer(buffer, 0, data);
+      return buffer;
+    });
+    this.#bindGroup = this.#device.createBindGroup({
+      label: "glass bubbles",
+      layout: this.#layout,
+      entries: [
+        { binding: 0, resource: { buffer: this.#uniforms.buffer } },
+        ...this.#storage.map((buffer, i) => ({ binding: i + 1, resource: { buffer } })),
+      ],
+    });
   }
 
   /**
-   * The colours as the shader gets them, or null while the tint or highlight is invalid (the
-   * background may be transparent). Read every frame, to follow CSS variables.
+   * The stops as the shader gets them, sorted, with their colours as the browser parsed them;
+   * null while any of them is invalid. Read every frame, to follow CSS variables.
    */
-  #colors() {
-    const { tint, highlight, background } = this.#probes.read();
-    if (!tint || !highlight) return null;
-    // Premultiplied later, in the shader; all zero when transparent.
-    return { tint, highlight, background: background ?? [0, 0, 0, 0] };
+  #stops() {
+    const stops = this.#settings?.stops.slice(0, MAX_STOPS) ?? [];
+    const colors = this.#probes.read();
+    const parsed = stops.map((stop, i) => ({
+      color: colors[STOP_KEYS[i]],
+      position: Math.min(Math.max(stop.position / 100, 0), 1),
+    }));
+    if (parsed.length === 0 || parsed.some((s) => !s.color)) return null;
+    return (parsed as { color: RGBA; position: number }[]).sort(
+      (a, b) => a.position - b.position,
+    );
   }
 
   draw(encoder: GPUCommandEncoder, target: Target, phase: number) {
-    const colors = this.#colors();
-    if (!colors) {
+    const stops = this.#stops();
+    const settings = this.#settings;
+    if (!stops || !settings || !this.#bindGroup) {
       clearTarget(encoder, target);
       return false;
     }
+    const { width, height } = target;
+    const lab = Object.fromEntries(
+      STOP_KEYS.map((key, i) => {
+        const stop = stops[Math.min(i, stops.length - 1)];
+        return [key, [...toOklab(stop.color), stop.position]];
+      }),
+    ) as Record<StopKey, number[]>;
+
+    let gradientOrigin: [number, number];
+    let gradientAxis: [number, number];
+    if (settings.gradient === "radial") {
+      gradientOrigin = [(settings.centerX / 100) * width, (settings.centerY / 100) * height];
+      const radius = (Math.max(settings.radius, 0.1) / 100) * Math.min(width, height);
+      gradientAxis = [1 / radius, 0];
+    } else {
+      // As CSS's linear-gradient(): 0° points up, 90° right, and the gradient runs between the
+      // corners it points from and to.
+      const angle = (settings.angle * Math.PI) / 180;
+      const [dx, dy] = [Math.sin(angle), -Math.cos(angle)];
+      const length = Math.abs(width * dx) + Math.abs(height * dy);
+      gradientOrigin = [width / 2, height / 2];
+      gradientAxis = [dx / length, dy / length];
+    }
+
     this.#uniforms.set({
-      ...colors,
-      resolution: [target.width, target.height],
+      ...lab,
+      stopCount: stops.length,
+      radial: settings.gradient === "radial" ? 1 : 0,
+      gradientOrigin,
+      gradientAxis,
+      resolution: [width, height],
       // Wrapped, so phase 1 draws exactly what phase 0 does.
       time: phase - Math.floor(phase),
     });
@@ -260,13 +451,14 @@ export class GlassBubbles implements ShaderRenderer<GlassBubblesSettings> {
     return true;
   }
 
-  /** The colours as the shader got them: the browser's parse of the settings, sRGB channels 0–1. */
+  /** The stops as the shader got them: sorted, with the browser's parse of each colour. */
   resolved() {
-    return { colors: this.#colors() };
+    return { stops: this.#stops(), bubbles: this.#bubbles.length };
   }
 
   destroy() {
     this.#uniforms.destroy();
+    for (const buffer of this.#storage) buffer.destroy();
     this.#probes.remove();
   }
 }
