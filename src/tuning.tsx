@@ -1,5 +1,4 @@
 import { Number, Select } from "@grui/core";
-import "@grui/core/styles.css";
 import { useId, type ReactNode } from "react";
 import { Color } from "./Color.tsx";
 import { COLOR_MIX_SPACE, type ShaderTuning } from "./Shader.tsx";

@@ -14,3 +14,7 @@ jobs:
   pages:
     if: ${{ !github.event.repository.is_template }} # skip in the template repo itself
     uses: sebastiangraz/shader-collection/.github/workflows/deploy-pages.yml@main
+    with:
+      # Temporary, until grUI is published: package.json links file:../grui/core, so clone
+      # grUI's main next to this repo and install @grui/core's deps (grUI uses bun) first.
+      install: git clone --depth 1 https://github.com/sebastiangraz/grUI.git ../grui && (cd ../grui && npx --yes bun@1.4 install --frozen-lockfile --filter @grui/core) && npm ci

@@ -10,6 +10,8 @@
 
     /* Bundler mode */
     "moduleResolution": "bundler",
+    // Types come from @grui/core's source, as in grUI's own client (its dist has no .d.ts).
+    "customConditions": ["@grui/source"],
     "allowImportingTsExtensions": true,
     "verbatimModuleSyntax": true,
     "moduleDetection": "force",
