@@ -22,17 +22,24 @@ export interface GlassBubblesSettings extends ShaderSettings {
   centerY: number;
   /** Radial: where the last stop is, in % of the frame's shorter side. */
   radius: number;
+  /** A fine grain over the frame, fixed to it, that varies the lightness: its strength (0–1), and
+   * its features' size in pixels of a frame 1080 pixels on its shorter side (larger frames get the
+   * same grain, only sharper). It breaks up banding, before and after a video's compression. */
+  grain: number;
+  grainSize: number;
   /** Big bubbles across the shorter side: zooms the whole scene. */
   scale: number;
   /** The big bubbles' size: 1 just touches the nearest neighbour; larger ones press flat. */
   size: number;
-  /** How thoroughly smaller bubbles fill the gaps between big ones, 0–1. */
+  /** How thoroughly smaller bubbles fill the gaps between big ones, 0–1; now and then one floats
+   * inside a big one instead. */
   fill: number;
   /** Picks the arrangement. */
   seed: number;
   /** How far each bubble wanders over a cycle, in its own radii. */
   drift: number;
-  /** How much smooth noise bends the outlines, 0–1, and the size of its features. */
+  /** How much smooth noise bends the outlines, 0–1, and the size of its features. Small bubbles
+   * are spared most of it, as surface tension keeps them round. */
   noise: number;
   noiseScale: number;
   // The rest are lengths in world units (a unit being the big bubbles' spacing) or strengths.
@@ -43,14 +50,13 @@ export interface GlassBubblesSettings extends ShaderSettings {
   /** The rim's profile, 0–1: a circular arc at 0; at 1 its curvature eases in and out, like a
    * squircle's corner, so neither where it starts nor where it ends shows. */
   smoothing: number;
+  /** How strongly big bubbles' rims mirror the big bubbles beside them, 0–1. */
+  reflection: number;
   /** The water between pressed bubbles. */
   gap: number;
   /** The dark outline's width and strength (0–1). */
   line: number;
   outline: number;
-  /** The bright fringe round each bubble: strength (0–1) and width. */
-  glow: number;
-  glowWidth: number;
 }
 
 export const glassBubbles: ShaderDefinition<GlassBubblesSettings> = {
@@ -69,6 +75,8 @@ export const glassBubbles: ShaderDefinition<GlassBubblesSettings> = {
     centerX: 50,
     centerY: 110,
     radius: 130,
+    grain: 0.2,
+    grainSize: 1.25,
     cycle: 16,
     scale: 2,
     size: 1.2,
@@ -76,15 +84,14 @@ export const glassBubbles: ShaderDefinition<GlassBubblesSettings> = {
     seed: 1,
     drift: 0.08,
     noise: 0.5,
-    noiseScale: 0.4,
-    refraction: 0.8,
-    rim: 0.06,
-    smoothing: 1,
+    noiseScale: 1,
+    refraction: 0.72,
+    rim: 0.24,
+    smoothing: 0.2,
+    reflection: 0.5,
     gap: 0.005,
     line: 0.004,
     outline: 0.85,
-    glow: 0,
-    glowWidth: 0.0035,
   },
   create: (device) => new GlassBubbles(device),
   Controls: GlassBubblesControls,

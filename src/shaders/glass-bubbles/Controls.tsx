@@ -45,6 +45,7 @@ const SECTIONS: { title: string; fields: NumberFields }[] = [
       { key: "refraction", label: "Refraction", min: 0, max: 1, step: 0.01 },
       { key: "rim", label: "Rim", min: 0.005, max: 0.3, step: 0.005 },
       { key: "smoothing", label: "Smoothing", min: 0, max: 1, step: 0.05 },
+      { key: "reflection", label: "Reflection", min: 0, max: 1, step: 0.05 },
     ],
   },
   {
@@ -52,10 +53,13 @@ const SECTIONS: { title: string; fields: NumberFields }[] = [
     fields: [
       { key: "outline", label: "Outline", min: 0, max: 1, step: 0.05 },
       { key: "line", label: "Line width", min: 0, max: 0.02, step: 0.0005 },
-      { key: "glow", label: "Glow", min: 0, max: 1, step: 0.05 },
-      { key: "glowWidth", label: "Glow width", min: 0, max: 0.05, step: 0.0005 },
     ],
   },
+];
+
+const GRAIN: NumberFields = [
+  { key: "grain", label: "Grain", min: 0, max: 1, step: 0.05 },
+  { key: "grainSize", label: "Grain size", min: 0.25, max: 4, step: 0.05 },
 ];
 
 const GRADIENTS = [
@@ -135,6 +139,7 @@ export const GlassBubblesControls = ({
             step={1}
           />,
         ])}
+        {numbers(GRAIN)}
         <CycleField
           value={settings.cycle}
           onChange={(cycle) => onChange({ cycle })}

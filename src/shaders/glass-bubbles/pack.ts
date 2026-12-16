@@ -4,10 +4,11 @@
 // The world is a square torus PERIOD units across, a unit being the big bubbles' spacing, so the
 // shader tiles it seamlessly and any frame shape shows the same arrangement. Big bubbles are
 // spread evenly over it and sized from their nearest neighbour, so neighbours touch or press;
-// then smaller and smaller generations fill the gaps, as oil drops do on water. A bubble is only
-// placed where it fits, give or take PRESS: one that overlaps a neighbour meets it on a flat wall
-// in the shader, so they look pressed together, and a small one pressed against a big one is
-// flattened while barely denting it.
+// then smaller and smaller generations fill the gaps, as oil drops do on water, down to a few
+// micro bubbles. A bubble is only placed where it fits, give or take PRESS: one that overlaps a
+// neighbour meets it on a flat wall in the shader, so they look pressed together, and a small one
+// pressed against a big one is flattened while barely denting it. Now and then a small one lands
+// inside a bigger one instead, and floats there, riding along with it.
 
 /** The world's width and height, in units of the big bubbles' spacing. */
 export const PERIOD = 8;
@@ -16,16 +17,32 @@ export const PERIOD = 8;
 export const BINS_PER_SIDE = 128;
 export const BIN_SIZE = PERIOD / BINS_PER_SIDE;
 
-/** The generations that fill the gaps: each bubble's typical radius, in world units. */
-const FILL_RADII = [0.1, 0.04, 0.016];
+/**
+ * The generations that fill the gaps, largest first: each one's typical radius, in world units,
+ * and how many sites it tries at a fill of 1, per bubble of that size that would tile the world.
+ * The larger ones try more, so they hold their own against the far more numerous small ones, and
+ * the last, micro bubbles, are only sprinkled.
+ */
+const FILL = [
+  { radius: 0.12, tries: 4 },
+  { radius: 0.05, tries: 2.5 },
+  { radius: 0.02, tries: 1.2 },
+  { radius: 0.007, tries: 0.12 },
+];
 // How far a new bubble may reach past the free space round its centre, as a fraction of it.
 const PRESS = 1.15;
-// How far a bubble's radius may stray from its generation's, either way.
-const SPREAD = 0.45;
-// A generation's smallest bubble, as a fraction of its typical radius.
-const SMALLEST = 0.5;
-// How many sites to try per bubble that would tile the world, at a fill of 1.
-const TRIES = 1.5;
+// How far a bubble's radius may stray from its generation's: up to this factor either way, spread
+// evenly on a log scale, so that sizes run on from one generation into the next.
+const SPREAD = 1.6;
+// The chance that a site inside a bubble takes a smaller one, to float inside it: rarer than one
+// in the gaps, which takes a bubble whenever there is room.
+const INSIDE = 0.015;
+// A bubble inside another is at most this fraction of its host's radius, and keeps at least
+// CLEARANCE (world units) from every outline, its host's included, so that drifting doesn't carry
+// it across one; from another bubble inside the same host, only a gap.
+const INSIDE_LARGEST = 0.22;
+const CLEARANCE = 0.05;
+const INSIDE_GAP = 0.01;
 
 /** One bubble at rest, in world units, with its motion's random parts. */
 export interface Bubble {
@@ -38,6 +55,10 @@ export interface Bubble {
   phase: number;
   /** Whole turns of its orbit per cycle: ±1. */
   turns: number;
+  /** One of the big bubbles, rather than one that fills the gaps. */
+  big: boolean;
+  /** The bubble it floats inside, which carries it along; -1 for one on the water. */
+  host: number;
 }
 
 // Mulberry32: a small, seeded generator of uniform numbers in [0, 1).
@@ -84,6 +105,8 @@ class SpatialHash {
   }
 
   add(i: number) {
+    // One inside another is inside its host's outline, so it changes no free space.
+    if (this.#bubbles[i].host >= 0) return;
     const { x, y, r } = this.#bubbles[i];
     const e = r + this.#reach;
     const c = this.#cell;
@@ -117,6 +140,40 @@ class SpatialHash {
       if (free < floor) break;
     }
     return free;
+  }
+}
+
+// Every bubble by the cells of a coarse grid that its circle comes within `pad` of: all a site
+// might lie in, or near enough to matter.
+class Overlaps {
+  static readonly #n = 32;
+  static readonly #cell = PERIOD / Overlaps.#n;
+  readonly #cells: number[][] = Array.from({ length: Overlaps.#n ** 2 }, () => []);
+  readonly #bubbles: Bubble[];
+  readonly #pad: number;
+
+  constructor(bubbles: Bubble[], pad: number) {
+    this.#bubbles = bubbles;
+    this.#pad = pad;
+    bubbles.forEach((_, i) => this.add(i));
+  }
+
+  add(i: number) {
+    const { x, y, r } = this.#bubbles[i];
+    const e = r + this.#pad;
+    const c = Overlaps.#cell;
+    const n = Overlaps.#n;
+    for (let cy = Math.floor((y - e) / c); cy <= Math.floor((y + e) / c); cy++) {
+      for (let cx = Math.floor((x - e) / c); cx <= Math.floor((x + e) / c); cx++) {
+        this.#cells[mod(cy, n) * n + mod(cx, n)].push(i);
+      }
+    }
+  }
+
+  near(x: number, y: number) {
+    const c = Overlaps.#cell;
+    const n = Overlaps.#n;
+    return this.#cells[mod(Math.floor(y / c), n) * n + mod(Math.floor(x / c), n)];
   }
 }
 
@@ -163,26 +220,71 @@ export const packBubbles = ({
     sites.forEach((o, j) => {
       if (j !== i) nearest = Math.min(nearest, distance(s.x, s.y, o.x, o.y));
     });
-    return { ...s, r: size * 0.5 * nearest * (0.85 + 0.3 * rand()), ...motion() };
+    return {
+      ...s,
+      r: size * 0.5 * nearest * (0.85 + 0.3 * rand()),
+      ...motion(),
+      big: true,
+      host: -1,
+    };
   });
 
+  // The room for a bubble at a site inside another, and that host; null if there is none for
+  // at least `smallest`.
+  const largest = FILL[0].radius * SPREAD;
+  const overlaps = new Overlaps(bubbles, largest + CLEARANCE);
+  const inside = (x: number, y: number, smallest: number) => {
+    const near = overlaps.near(x, y);
+    // The host: the one whose outline the site is furthest inside, as the shader finds it.
+    let host = -1;
+    let power = 0;
+    for (const i of near) {
+      const b = bubbles[i];
+      const d = distance(x, y, b.x, b.y);
+      if (b.host < 0 && d * d - b.r * b.r < power) {
+        power = d * d - b.r * b.r;
+        host = i;
+      }
+    }
+    if (host < 0) return null;
+    const h = bubbles[host];
+    let room = Math.min(h.r * INSIDE_LARGEST, h.r - distance(x, y, h.x, h.y) - CLEARANCE);
+    for (const i of near) {
+      if (i === host || room < smallest) continue;
+      const b = bubbles[i];
+      // Another one inside this host only needs a gap; one inside another host is far off.
+      const keep = b.host < 0 ? CLEARANCE : INSIDE_GAP;
+      room = Math.min(room, distance(x, y, b.x, b.y) - b.r - keep);
+    }
+    return room < smallest ? null : { room, host };
+  };
+
   // The gaps, filled generation by generation: a random site takes a bubble if there is room
-  // for at least the generation's smallest.
-  for (const radius of FILL_RADII) {
-    const smallest = radius * SMALLEST;
+  // for at least the generation's smallest; one inside a bubble does only now and then.
+  for (const { radius, tries: perBubble } of FILL) {
+    const smallest = radius / SPREAD;
     // Room beyond this is more than the generation's largest bubble needs.
-    const hash = new SpatialHash(bubbles, (radius * (1 + SPREAD)) / PRESS);
+    const hash = new SpatialHash(bubbles, (radius * SPREAD) / PRESS);
     const tries = Math.round(
-      (TRIES * Math.max(fill, 0) * PERIOD * PERIOD) / (Math.PI * radius * radius),
+      (perBubble * Math.max(fill, 0) * PERIOD * PERIOD) / (Math.PI * radius * radius),
     );
     for (let k = 0; k < tries; k++) {
       const x = rand() * PERIOD;
       const y = rand() * PERIOD;
-      const want = radius * (1 - SPREAD + 2 * SPREAD * rand());
-      const room = hash.free(x, y, smallest / PRESS) * PRESS;
-      if (room < smallest) continue;
-      bubbles.push({ x, y, r: Math.min(want, room), ...motion() });
+      const want = radius * SPREAD ** (2 * rand() - 1);
+      const free = hash.free(x, y, smallest / PRESS);
+      let room = free * PRESS;
+      let host = -1;
+      if (free < 0) {
+        const site = rand() < INSIDE ? inside(x, y, smallest) : null;
+        if (!site) continue;
+        ({ room, host } = site);
+      } else if (room < smallest) {
+        continue;
+      }
+      bubbles.push({ x, y, r: Math.min(want, room), ...motion(), big: false, host });
       hash.add(bubbles.length - 1);
+      overlaps.add(bubbles.length - 1);
     }
   }
   return bubbles;
@@ -192,7 +294,7 @@ export const packBubbles = ({
 export interface Bins {
   /**
    * Two vec4s per bubble: (x, y, radius, orbit radius) at rest, in world units, and
-   * (orbit phase, turns per cycle, 0, 0).
+   * (orbit phase, turns per cycle, 1 + its host's index or 0 on the water, 1 if it is big).
    */
   bubbles: Float32Array<ArrayBuffer>;
   /** Per bin, row by row: where its bubbles start in `indices`, and how many there are. */
@@ -203,24 +305,26 @@ export interface Bins {
 }
 
 /**
- * Lists in each bin every bubble that comes within `reach(radius)` of it as it orbits by up to
- * `drift` times its radius: all a pixel needs to find which bubble it is in, that bubble's walls
- * and its nearest outline.
+ * Lists in each bin every bubble that comes within `reach(bubble)` of it as it orbits by up to
+ * `drift` times its radius (and its host, if it has one, by its own): all a pixel needs to find
+ * which bubble it is in, that bubble's walls and its nearest outline.
  */
 export const binBubbles = (
   bubbles: readonly Bubble[],
   drift: number,
-  reach: (radius: number) => number,
+  reach: (bubble: Bubble) => number,
 ): Bins => {
   const n = BINS_PER_SIDE;
   const lists: number[][] = Array.from({ length: n * n }, () => []);
   const data = new Float32Array(bubbles.length * 8);
+  const orbitOf = (b: Bubble) => Math.max(drift, 0) * b.r * b.wander;
 
   bubbles.forEach((b, i) => {
-    const orbit = Math.max(drift, 0) * b.r * b.wander;
-    data.set([b.x, b.y, b.r, orbit, b.phase, b.turns, 0, 0], i * 8);
+    const orbit = orbitOf(b);
+    data.set([b.x, b.y, b.r, orbit, b.phase, b.turns, b.host + 1, b.big ? 1 : 0], i * 8);
 
-    const e = b.r + orbit + reach(b.r);
+    const carried = b.host >= 0 ? orbitOf(bubbles[b.host]) : 0;
+    const e = b.r + orbit + carried + reach(b);
     for (let cy = Math.floor((b.y - e) / BIN_SIZE); cy <= Math.floor((b.y + e) / BIN_SIZE); cy++) {
       for (let cx = Math.floor((b.x - e) / BIN_SIZE); cx <= Math.floor((b.x + e) / BIN_SIZE); cx++) {
         // The distance from the bubble's centre to the bin (unwrapped, so on the bubble's side).

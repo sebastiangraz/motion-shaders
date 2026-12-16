@@ -5,26 +5,33 @@
 // The drops have no colour of their own: everything in them is the backdrop, seen through them.
 // - ./pack.ts lays the drops out; the shader finds which one a pixel is in (the one of least
 //   power, so drops that overlap meet on a flat wall, as pressed drops do) and how far it is
-//   from that drop's outline.
+//   from that drop's outline. A few small drops float inside bigger ones instead: they take no
+//   part in that, and are drawn over their host, seen through it.
 // - Smooth noise bends the space the drops are found in, so their outlines aren't perfect
-//   circles: big drops wobble, small ones (smaller than the noise) stay nearly round.
+//   circles: big drops wobble, and small ones, which surface tension holds rounder, are spared
+//   most of it. Each frame a compute pass finds where the noise puts each small drop's centre,
+//   so that it bends round that centre only a little, yet sits where the bent space puts it.
 // - A drop is a lens. A big one is a flat pancake with a curved rim `rim` wide: its middle shows
 //   the backdrop as it is, and its rim bends the view inwards, so a top edge shows what lies
 //   below it and a bottom edge what lies above. A small one is all rim, a dome, and shows the
 //   backdrop upside down. With `smoothing` the rim's curvature eases in and out (a squircle's
 //   corner rather than a circle's), so neither where it starts nor where it ends shows as a line.
+// - A big drop's rim is also a convex mirror: near a big neighbour it shows that neighbour's edge,
+//   squeezed against its own outline, most strongly where the rim is steepest.
 // - Where the oil meets the water the light is bent away: a thin dark line on the outline.
-//   Just outside it, the water's meniscus gathers light: a bright fringe, which fills the narrow
-//   gaps between pressed drops.
+// - Over it all, a fine grain, fixed to the frame, varies the lightness.
 // - Every blend is Gaussian: the pixel filter (taps spread as a Gaussian wherever an outline is
 //   near; elsewhere everything is smooth, the rims included), the edges' coverage and the
 //   rounding where walls meet.
-// Each drop orbits its place a whole number of times per cycle, so every frame is a function of
-// the phase alone and the cycle's last frame leads straight back into its first.
+// Each drop orbits its place a whole number of times per cycle (one inside another is carried
+// round with its host too), so every frame is a function of the phase alone and the cycle's last
+// frame leads straight back into its first.
 import {
   clearTarget,
+  ComputeKernel,
   defineStruct,
   FullscreenPass,
+  linearWorkgroups,
   UniformBuffer,
   type Target,
 } from "../../gpu/index.ts";
@@ -62,6 +69,11 @@ const PARAM_FIELDS = {
   stop3: "vec4f",
   stop4: "vec4f",
   stop5: "vec4f",
+  /** The grain's strength (0–1), and its features' size in pixels. */
+  grain: "f32",
+  grainSize: "f32",
+  /** How far through its cycle the animation is, 0–1. */
+  time: "f32",
   // Lengths are in world units: the big bubbles' spacing.
   period: "f32",
   binSize: "f32",
@@ -70,6 +82,8 @@ const PARAM_FIELDS = {
   rim: "f32",
   /** 0: the rim is a circular arc; 1: its curvature eases in and out. */
   smoothing: "f32",
+  /** How strongly big bubbles' rims mirror their big neighbours, 0–1. */
+  reflection: "f32",
   /** The noise's cells across the period (a whole number, so it wraps with the world), and how
    * far it moves the drops' outlines at most, in world units. */
   noiseCells: "f32",
@@ -78,18 +92,24 @@ const PARAM_FIELDS = {
   gap: "f32",
   line: "f32",
   outline: "f32",
-  glow: "f32",
-  glowWidth: "f32",
 } as const;
 
 const Params = defineStruct("Params", PARAM_FIELDS);
 
-// The fringe fades over this many glowWidths; bins reach this far past each bubble's outline.
-const GLOW_REACH = 5;
-
 // The noise moves outlines by up to this many of its cells' widths at a noise of 1: as much as it
 // can without folding space over, which would tear the outlines.
 const NOISE_AMP = 0.15;
+// The most the noise stretches lengths, at a noise of 1: a small bubble, spared most of it, may lie
+// this much further (as a fraction of its radius) from where the bent space finds it.
+const NOISE_STRETCH = 0.85;
+// How much of the noise's bending small bubbles are spared.
+const SPARED = 0.8;
+
+// A big rim as a convex mirror: what lies beyond its circle shows MIRROR times nearer to it, in
+// the rim's outer MIRROR_DEPTH, fading inwards as the rim flattens. So it shows what lies up to
+// (1 + MIRROR) * MIRROR_DEPTH rims from a point in it.
+const MIRROR = 3;
+const MIRROR_DEPTH = 0.45;
 
 // The pixel filter's taps, for a Gaussian of deviation 1: rings at the radii that split its
 // weight equally (Box–Muller over a stratified grid), each ring turned against the last so no
@@ -104,116 +124,12 @@ const TAPS = Array.from({ length: RINGS * SPOKES }, (_, k) => {
   return `vec2f(${(r * Math.cos(a)).toFixed(6)}, ${(r * Math.sin(a)).toFixed(6)})`;
 });
 
-const FRAGMENT = /* wgsl */ `
+// What both passes share: the parameters, and the noise that bends the world.
+const COMMON = /* wgsl */ `
 ${Params.wgsl}
 @group(0) @binding(0) var<uniform> u: Params;
-// Per bubble: (x, y, radius, 0), where it is this frame.
-@group(0) @binding(1) var<storage, read> bubbles: array<vec4f>;
-// Per bin: where its bubbles start in \`indices\`, and how many there are.
-@group(0) @binding(2) var<storage, read> ranges: array<vec2u>;
-@group(0) @binding(3) var<storage, read> indices: array<u32>;
 
 const TAU = 6.28318530718;
-const NONE = 0xffffffffu;
-// The sine of the angle at which the oil's surface meets the water (about 56°): the steepest its
-// rim gets.
-const CONTACT_SIN = 0.83;
-// The pixel filter, a Gaussian of about half a pixel's deviation: TAPS spread over a Gaussian of
-// FILTER_SPREAD pixels, each blurring its own edges by EDGE_BLUR pixels more.
-const TAPS = array<vec2f, ${TAPS.length}>(
-  ${TAPS.join(",\n  ")}
-);
-const FILTER_SPREAD = 0.4;
-const EDGE_BLUR = 0.3;
-// Where walls meet, corners are rounded by a Gaussian of this many times the rounding's reach.
-const ROUNDING = 0.5;
-
-fn linearToSrgb(c: vec3f) -> vec3f {
-  let lo = c * 12.92;
-  let hi = 1.055 * pow(c, vec3f(1.0 / 2.4)) - 0.055;
-  return mix(lo, hi, step(vec3f(0.0031308), c));
-}
-
-fn oklabToLinear(lab: vec3f) -> vec3f {
-  let l_ = lab.x + 0.3963377774 * lab.y + 0.2158037573 * lab.z;
-  let m_ = lab.x - 0.1055613458 * lab.y - 0.0638541728 * lab.z;
-  let s_ = lab.x - 0.0894811769 * lab.y - 1.2914855480 * lab.z;
-  let lms = vec3f(l_ * l_ * l_, m_ * m_ * m_, s_ * s_ * s_);
-  let invM = mat3x3f(
-    4.0767416621, -1.2684380046, -0.0041960863,
-    -3.3077115913, 2.6097574011, -0.7034186147,
-    0.2309699292, -0.3413193965, 1.7076147010
-  );
-  return invM * lms;
-}
-
-// The gradient between stops a and b, if t is past a; else lab, the colour before it.
-fn stretch(lab: vec3f, a: vec4f, b: vec4f, t: f32) -> vec3f {
-  let along = clamp((t - a.w) / max(b.w - a.w, 1e-6), 0.0, 1.0);
-  return select(lab, mix(a.xyz, b.xyz, along), t > a.w);
-}
-
-// The backdrop at a pixel (which may lie outside the frame): the gradient, mixed in Oklab, as
-// linear sRGB. Every stretch is walked (those past the last stop are that stop throughout), so
-// nothing indexes the stops.
-fn backdrop(px: vec2f) -> vec3f {
-  let rel = px - u.gradientOrigin;
-  let t = select(dot(rel, u.gradientAxis) + 0.5, length(rel) * u.gradientAxis.x, u.radial > 0.5);
-  var lab = u.stop0.xyz;
-  lab = stretch(lab, u.stop0, u.stop1, t);
-  lab = stretch(lab, u.stop1, u.stop2, t);
-  lab = stretch(lab, u.stop2, u.stop3, t);
-  lab = stretch(lab, u.stop3, u.stop4, t);
-  lab = stretch(lab, u.stop4, u.stop5, t);
-  return max(oklabToLinear(lab), vec3f(0.0));
-}
-
-struct Seen {
-  // From the pixel to the bubble's centre, the short way round the world.
-  delta: vec2f,
-  radius: f32,
-}
-
-// Bubble i, as seen from p.
-fn bubbleAt(i: u32, p: vec2f) -> Seen {
-  let b = bubbles[i];
-  var delta = b.xy - p;
-  delta -= u.period * round(delta / u.period);
-  return Seen(delta, b.z);
-}
-
-// A distance inside a shape, and its gradient (which points further in).
-struct Inside {
-  d: f32,
-  g: vec2f,
-}
-
-// erf, after Abramowitz and Stegun 7.1.26 (within 1.5e-7).
-fn erf(x: f32) -> f32 {
-  let t = 1.0 / (1.0 + 0.3275911 * abs(x));
-  let poly = ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t
-    + 0.254829592) * t;
-  return sign(x) * (1.0 - poly * exp(-x * x));
-}
-
-// The standard normal distribution's density and cumulative distribution.
-fn normalPdf(x: f32) -> f32 {
-  return 0.3989422804 * exp(-0.5 * x * x);
-}
-
-fn normalCdf(x: f32) -> f32 {
-  return 0.5 + 0.5 * erf(x * 0.7071067812);
-}
-
-// Smooth minimum of two distances: min() blurred by a Gaussian of deviation s across their
-// difference, so it rounds where they meet with no edge to the rounding. Its gradient is exact.
-fn smin(a: Inside, b: Inside, s: f32) -> Inside {
-  let sigma = max(s, 1e-7);
-  let x = b.d - a.d;
-  // How much of b there is in the blend.
-  let h = normalCdf(-x / sigma);
-  return Inside(a.d + x * h - sigma * normalPdf(x / sigma), mix(a.g, b.g, h));
-}
 
 // A gradient at a corner of the noise's lattice, which repeats every \`cells\` cells.
 fn latticeGradient(c: vec2i, cells: i32, seed: u32) -> vec2f {
@@ -251,16 +167,18 @@ fn noised(p: vec2f, cells: i32, seed: u32) -> vec3f {
 }
 
 // Where the drops are looked for from world point p: p moved by two octaves of noise, which
-// bends their outlines. Also how that stretches lengths: its Jacobian, by columns.
+// bends their outlines; how far it moved; and how that stretches lengths: its Jacobian, by
+// columns.
 struct Warp {
   q: vec2f,
+  moved: vec2f,
   dx: vec2f,
   dy: vec2f,
 }
 
 fn warp(p: vec2f) -> Warp {
   if (u.noiseAmp <= 0.0) {
-    return Warp(p, vec2f(1.0, 0.0), vec2f(0.0, 1.0));
+    return Warp(p, vec2f(0.0), vec2f(1.0, 0.0), vec2f(0.0, 1.0));
   }
   var moved = vec2f(0.0);
   var dx = vec2f(1.0, 0.0);
@@ -279,12 +197,190 @@ fn warp(p: vec2f) -> Warp {
     frequency *= 2.0;
     amp *= 0.5;
   }
-  return Warp(p + moved, dx, dy);
+  return Warp(p + moved, moved, dx, dy);
+}
+`;
+
+// Once a frame, where every bubble is: each orbits its place, one inside another is carried
+// along by its host as well, and a small one's centre is moved most of the way to the world point
+// the noise bends there (see \`bubbleAt\` in the fragment shader).
+const COMPUTE = /* wgsl */ `
+${COMMON}
+// Per bubble, two vec4s: (x, y, radius, orbit radius) at rest, and (orbit phase, turns per cycle,
+// 1 + its host's index or 0, 1 if it is big).
+@group(0) @binding(1) var<storage, read> motion: array<vec4f>;
+// Per bubble: (x, y, radius, spared): see the fragment shader.
+@group(0) @binding(2) var<storage, read_write> bubbles: array<vec4f>;
+
+const SPARED = ${SPARED};
+
+// Where bubble i's own orbit has taken it.
+fn orbiting(i: u32) -> vec2f {
+  let rest = motion[2u * i];
+  let m = motion[2u * i + 1u];
+  let angle = TAU * (m.x + m.y * u.time);
+  return rest.xy + rest.w * vec2f(cos(angle), sin(angle));
 }
 
-// A distance and gradient found in the warped space, as lengths in the world.
-fn unwarp(x: Inside, w: Warp) -> Inside {
-  let g = vec2f(dot(w.dx, x.g), dot(w.dy, x.g));
+// The world point that the warp takes to q: Newton's method, from where undoing the noise's move
+// at q would put it. The warp never folds, so it converges in a few steps.
+fn unwarpPoint(q: vec2f) -> vec2f {
+  var p = q - warp(q).moved;
+  for (var n = 0u; n < 3u; n++) {
+    let w = warp(p);
+    let r = w.q - q;
+    let det = w.dx.x * w.dy.y - w.dy.x * w.dx.y;
+    p -= vec2f(w.dy.y * r.x - w.dy.x * r.y, w.dx.x * r.y - w.dx.y * r.x) / det;
+  }
+  return p;
+}
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3u, @builtin(num_workgroups) groups: vec3u) {
+  let i = id.x + id.y * groups.x * 64u;
+  if (i >= arrayLength(&motion) / 2u) {
+    return;
+  }
+  let m = motion[2u * i + 1u];
+  var centre = orbiting(i);
+  let host = u32(m.z);
+  if (host > 0u) {
+    centre += orbiting(host - 1u) - motion[2u * (host - 1u)].xy;
+  }
+  var spared = 0.0;
+  if (m.w < 0.5) {
+    spared = SPARED;
+    if (u.noiseAmp > 0.0) {
+      centre = mix(centre, unwarpPoint(centre), SPARED);
+    }
+  }
+  bubbles[i] = vec4f(centre, motion[2u * i].z, spared + select(0.0, 2.0, host > 0u));
+}
+`;
+
+const FRAGMENT = /* wgsl */ `
+${COMMON}
+// Per bubble, where it is this frame: (x, y, radius, spared). \`spared\` is how much of the noise's
+// bending it is spared (0 for a big one), plus 2 if it floats inside another; (x, y) is its centre
+// in the world bent by that much less (see \`bubbleAt\`).
+@group(0) @binding(1) var<storage, read> bubbles: array<vec4f>;
+// Per bin: where its bubbles start in \`indices\`, and how many there are.
+@group(0) @binding(2) var<storage, read> ranges: array<vec2u>;
+@group(0) @binding(3) var<storage, read> indices: array<u32>;
+
+const NONE = 0xffffffffu;
+// The sine of the angle at which the oil's surface meets the water (about 56°): the steepest its
+// rim gets.
+const CONTACT_SIN = 0.83;
+// The pixel filter, a Gaussian of about half a pixel's deviation: TAPS spread over a Gaussian of
+// FILTER_SPREAD pixels, each blurring its own edges by EDGE_BLUR pixels more.
+const TAPS = array<vec2f, ${TAPS.length}>(
+  ${TAPS.join(",\n  ")}
+);
+const FILTER_SPREAD = 0.4;
+const EDGE_BLUR = 0.3;
+// Where walls meet, corners are rounded by a Gaussian of this many times the rounding's reach.
+const ROUNDING = 0.5;
+const MIRROR = ${MIRROR};
+const MIRROR_DEPTH = ${MIRROR_DEPTH};
+const GHOST_BLUR = 0.7;
+// The grain: the deviation of the lightness (Oklab L) it adds at a strength of 1, and what scales
+// two layers of gradient noise to a deviation of 1.
+const GRAIN = 0.05;
+const GRAIN_NORM = 3.285;
+
+fn linearToSrgb(c: vec3f) -> vec3f {
+  let lo = c * 12.92;
+  let hi = 1.055 * pow(c, vec3f(1.0 / 2.4)) - 0.055;
+  return mix(lo, hi, step(vec3f(0.0031308), c));
+}
+
+fn oklabToLinear(lab: vec3f) -> vec3f {
+  let l_ = lab.x + 0.3963377774 * lab.y + 0.2158037573 * lab.z;
+  let m_ = lab.x - 0.1055613458 * lab.y - 0.0638541728 * lab.z;
+  let s_ = lab.x - 0.0894811769 * lab.y - 1.2914855480 * lab.z;
+  let lms = vec3f(l_ * l_ * l_, m_ * m_ * m_, s_ * s_ * s_);
+  let invM = mat3x3f(
+    4.0767416621, -1.2684380046, -0.0041960863,
+    -3.3077115913, 2.6097574011, -0.7034186147,
+    0.2309699292, -0.3413193965, 1.7076147010
+  );
+  return invM * lms;
+}
+
+fn linearToOklab(c: vec3f) -> vec3f {
+  let lms = mat3x3f(
+    0.4122214708, 0.2119034982, 0.0883024619,
+    0.5363325363, 0.6806995451, 0.2817188376,
+    0.0514459929, 0.1073969566, 0.6299787005
+  ) * max(c, vec3f(0.0));
+  return mat3x3f(
+    0.2104542553, 1.9779984951, 0.0259040371,
+    0.7936177850, -2.4285922050, 0.7827717662,
+    -0.0040720468, 0.4505937099, -0.8086757660
+  ) * pow(lms, vec3f(1.0 / 3.0));
+}
+
+// The gradient between stops a and b, if t is past a; else lab, the colour before it.
+fn stretch(lab: vec3f, a: vec4f, b: vec4f, t: f32) -> vec3f {
+  let along = clamp((t - a.w) / max(b.w - a.w, 1e-6), 0.0, 1.0);
+  return select(lab, mix(a.xyz, b.xyz, along), t > a.w);
+}
+
+// The backdrop at a pixel (which may lie outside the frame): the gradient, mixed in Oklab, as
+// linear sRGB. Every stretch is walked (those past the last stop are that stop throughout), so
+// nothing indexes the stops.
+fn backdrop(px: vec2f) -> vec3f {
+  let rel = px - u.gradientOrigin;
+  let t = select(dot(rel, u.gradientAxis) + 0.5, length(rel) * u.gradientAxis.x, u.radial > 0.5);
+  var lab = u.stop0.xyz;
+  lab = stretch(lab, u.stop0, u.stop1, t);
+  lab = stretch(lab, u.stop1, u.stop2, t);
+  lab = stretch(lab, u.stop2, u.stop3, t);
+  lab = stretch(lab, u.stop3, u.stop4, t);
+  lab = stretch(lab, u.stop4, u.stop5, t);
+  return max(oklabToLinear(lab), vec3f(0.0));
+}
+
+struct Seen {
+  // From the pixel to the bubble's centre, the short way round the world, in the space the
+  // bubble is found in.
+  delta: vec2f,
+  radius: f32,
+  // How much of the noise's bending it is spared.
+  spared: f32,
+  // Whether it floats inside another bubble.
+  inside: bool,
+}
+
+// Bubble i, as seen from the pixel the warp \`w\` moves. A bubble spared some of the noise is
+// found from the world point moved only the rest of the way: with its centre moved most of the
+// way back to the world point the warp bends there (by the compute pass), it sits where the
+// bent space puts it, but round that centre it bends only as much as it isn't spared.
+fn bubbleAt(i: u32, w: Warp) -> Seen {
+  let b = bubbles[i];
+  let inside = b.w >= 2.0;
+  let spared = b.w - select(0.0, 2.0, inside);
+  var delta = b.xy - w.q + spared * w.moved;
+  delta -= u.period * round(delta / u.period);
+  return Seen(delta, b.z, spared, inside);
+}
+
+// A distance inside a shape, and its gradient (which points further in).
+struct Inside {
+  d: f32,
+  g: vec2f,
+}
+
+// A gradient in the space a bubble spared \`spared\` of the noise is found in, as one in the world:
+// v through the transpose of how that space stretches the world's lengths.
+fn toWorld(v: vec2f, spared: f32, w: Warp) -> vec2f {
+  return mix(vec2f(dot(w.dx, v), dot(w.dy, v)), v, spared);
+}
+
+// A distance and gradient found in that space, as lengths in the world.
+fn unwarp(x: Inside, spared: f32, w: Warp) -> Inside {
+  let g = toWorld(x.g, spared, w);
   let after = length(g);
   if (after < 1e-6) {
     return x;
@@ -293,18 +389,81 @@ fn unwarp(x: Inside, w: Warp) -> Inside {
   return Inside(x.d * ratio, g * ratio);
 }
 
+// How far inside a bubble's circle the pixel is, in the world.
+fn circle(b: Seen, w: Warp) -> Inside {
+  let toCentre = length(b.delta);
+  return unwarp(Inside(b.radius - toCentre, b.delta / max(toCentre, 1e-6)), b.spared, w);
+}
+
+// erf, after Abramowitz and Stegun 7.1.26 (within 1.5e-7).
+fn erf(x: f32) -> f32 {
+  let t = 1.0 / (1.0 + 0.3275911 * abs(x));
+  let poly = ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t
+    + 0.254829592) * t;
+  return sign(x) * (1.0 - poly * exp(-x * x));
+}
+
+// The standard normal distribution's density and cumulative distribution.
+fn normalPdf(x: f32) -> f32 {
+  return 0.3989422804 * exp(-0.5 * x * x);
+}
+
+fn normalCdf(x: f32) -> f32 {
+  return 0.5 + 0.5 * erf(x * 0.7071067812);
+}
+
+// Smooth minimum of two distances: min() blurred by a Gaussian of deviation s across their
+// difference, so it rounds where they meet with no edge to the rounding. Its gradient is exact.
+fn smin(a: Inside, b: Inside, s: f32) -> Inside {
+  let sigma = max(s, 1e-7);
+  let x = b.d - a.d;
+  // How much of b there is in the blend.
+  let h = normalCdf(-x / sigma);
+  return Inside(a.d + x * h - sigma * normalPdf(x / sigma), mix(a.g, b.g, h));
+}
+
+// The lens's slope \`d\` in from the outline of a rim \`rim\` wide: flat inside the rim, then
+// curving down to the outline. The sine of its slope runs from 0 to the contact angle's across
+// the rim: evenly for a circular arc, or eased in and out (smootherstep) for a squircle's corner,
+// which has no visible start or end.
+fn slopeAt(d: f32, rim: f32) -> f32 {
+  let t = 1.0 - clamp(d / rim, 0.0, 1.0);
+  let eased = t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+  let s = mix(t, eased, u.smoothing) * CONTACT_SIN;
+  return s / sqrt(1.0 - s * s);
+}
+
+// The dark line on an outline \`d\` away, deeper and more saturated than what it darkens: a
+// half-Gaussian \`width\` wide, at full strength on the outline and fading inwards.
+fn darken(color: vec3f, d: f32, width: f32) -> vec3f {
+  let along = max(d, 0.0) / width;
+  return mix(color, color * color * 0.12, clamp(u.outline * exp(-along * along), 0.0, 1.0));
+}
+
 // Interleaved gradient noise (Jimenez): spreads the last bit of 8-bit output so the gradients
 // don't band.
 fn dither(px: vec2f) -> f32 {
   return fract(52.9829189 * fract(dot(px, vec2f(0.06711056, 0.00583715)))) - 0.5;
 }
 
+// The grain at a pixel, of deviation about 1: two layers of gradient noise with features
+// \`grainSize\` pixels across, turned against the pixel grid and each other, so that no lattice
+// shows and none lines up with the pixels. It doesn't move, so it costs a video's encoder little.
+fn grainAt(px: vec2f) -> f32 {
+  let p = px / max(u.grainSize, 0.05);
+  let a = mat2x2f(0.8775826, 0.4794255, -0.4794255, 0.8775826) * p;
+  let b = mat2x2f(-0.5048461, 0.8632094, -0.8632094, -0.5048461) * p + vec2f(517.0, 173.0);
+  return (noised(a, 65536, 7u).x + noised(b, 65536, 11u).x) * GRAIN_NORM;
+}
+
 // The colour at a point of the frame (in pixels), and whether an outline is near enough that the
 // pixel filter needs all its taps there. A rim needs none: however hard it bends the backdrop, it
-// stays smooth.
+// stays smooth. Also how much a reflected outline darkens it, which is smooth enough to need no
+// filter either, and is left to darken the filtered colour.
 struct Shaded {
   color: vec3f,
   near: bool,
+  ghost: f32,
 }
 
 // Pixels per world unit.
@@ -312,8 +471,9 @@ fn pixelsPerUnit() -> f32 {
   return min(u.resolution.x, u.resolution.y) / max(u.scale, 0.1);
 }
 
-// The colour at \`pos\` (in pixels), whose world point the warp \`w\` moves.
-fn shade(pos: vec2f, w: Warp) -> Shaded {
+// The colour at \`pos\` (in pixels), whose world point the warp \`w\` moves; with reflections if
+// \`mirroring\`.
+fn shade(pos: vec2f, w: Warp, mirroring: bool) -> Shaded {
   let unit = pixelsPerUnit();
   let px = 1.0 / unit;
   let q = w.q - u.period * floor(w.q / u.period);
@@ -323,66 +483,115 @@ fn shade(pos: vec2f, w: Warp) -> Shaded {
 
   // The bubble the point is in: the one of least power, |q − c|² − r². Overlapping bubbles meet
   // on their radical axis, a straight wall, and a small bubble pressed against a big one is
-  // flattened while the big one is barely dented. Also the nearest outline, seen from outside.
+  // flattened while the big one is barely dented. Also the nearest outline, seen from outside,
+  // and the bubble floating inside another that the point is nearest the middle of.
   var owner = NONE;
   var power = 1e9;
-  var mine = Seen(vec2f(1e3), 0.0);
-  var nearest = Inside(-1e9, vec2f(0.0));
+  let nobody = Seen(vec2f(1e3), 0.0, 0.0, false);
+  var mine = nobody;
+  var nearest = nobody;
+  var nearestIn = -1e9;
+  var floater = nobody;
+  var floaterIn = -1e9;
   for (var k = 0u; k < range.y; k++) {
     let i = indices[range.x + k];
-    let b = bubbleAt(i, q);
+    let b = bubbleAt(i, w);
+    let inside = b.radius - length(b.delta);
+    if (b.inside) {
+      if (inside > floaterIn) {
+        floaterIn = inside;
+        floater = b;
+      }
+      continue;
+    }
     let pw = dot(b.delta, b.delta) - b.radius * b.radius;
     if (pw < power) {
       power = pw;
       owner = i;
       mine = b;
     }
-    let toCentre = length(b.delta);
-    if (b.radius - toCentre > nearest.d) {
-      nearest = Inside(b.radius - toCentre, b.delta / max(toCentre, 1e-6));
+    if (inside > nearestIn) {
+      nearestIn = inside;
+      nearest = b;
     }
   }
 
   let here = backdrop(pos);
   var drop = here;
-  // How far in from its bubble's outline the point is (negative outside); \`shape\` is the same
-  // with rounder corners, for the lens.
-  var outline = nearest;
-  var shape = nearest;
-  var rim = max(u.rim, px);
+  // How far in from its bubble's outline the point is (negative outside), in the world.
+  var outline = Inside(-1e9, vec2f(0.0));
+  if (nearestIn > -1e8) {
+    outline = circle(nearest, w);
+  }
+  let lineWidth = max(u.line, px);
+  var near = false;
+  var ghost = 0.0;
   if (owner != NONE) {
     let radius = mine.radius;
-    let toCentre = length(mine.delta);
     // The rim's width: all of a small bubble, which makes it a dome.
-    rim = max(min(u.rim, radius), px);
-    shape = Inside(radius - toCentre, mine.delta / max(toCentre, 1e-6));
-    var edge = shape;
+    let rim = max(min(u.rim, radius), px);
+    // Its circle; and that cut by the walls, \`edge\`, and with rounder corners, \`shape\`, for the
+    // lens.
+    let own = circle(mine, w);
+    var shape = own;
+    var edge = own;
+    // The gradient of the bubble's power, halved and negated, in the world.
+    let mineG = toWorld(mine.delta, mine.spared, w);
+
+    // A big rim mirrors what lies beyond it, squeezed: what lies beyond its circle shows MIRROR
+    // times nearer to it, in the rim's outer part, so the point \`d\` in from the circle shows the
+    // point \`away\` from here, MIRROR times as far out past it. Of what is there, the big neighbour
+    // it is deepest in (or nearest) shows, which the walls' loop finds.
+    let d = max(own.d, 0.0);
+    let reach = d / (MIRROR_DEPTH * rim);
+    let mirrors = mirroring && mine.spared == 0.0 && u.reflection > 0.0 && reach < 1.0;
+    let away = -own.g * d * (1.0 + MIRROR);
+    // A big bubble's space moves as the bent world does.
+    let bent = w.dx * away.x + w.dy * away.y;
+    var there = nobody;
+    var thereIn = -1e9;
+
     for (var k = 0u; k < range.y; k++) {
       let i = indices[range.x + k];
       if (i == owner) {
         continue;
       }
-      let b = bubbleAt(i, q);
+      let b = bubbleAt(i, w);
+      if (b.inside) {
+        continue;
+      }
+      if (mirrors && b.spared == 0.0) {
+        let moved = b.delta - bent;
+        let inside = b.radius - length(moved);
+        if (inside > thereIn) {
+          thereIn = inside;
+          there = Seen(moved, b.radius, 0.0, false);
+        }
+      }
       let between = mine.delta - b.delta;
       let apart = length(between);
       if (apart < 1e-6) {
         continue;
       }
-      // The wall shared with bubble i, less this bubble's share of the water between them: the
-      // smaller bubble gives way, so a big one keeps its round outline beside a small one.
+      // How deep the wall shared with bubble i cuts into this bubble's circle, less this
+      // bubble's share of the water between them: the smaller bubble gives way, so a big one
+      // keeps its round outline beside a small one. One that misses it is no wall at all, and a
+      // shallow cut gets corners only as round as it is deep, so it doesn't pull in the outline
+      // beside it.
       let share = u.gap * b.radius / (radius + b.radius);
-      let wall = Inside(
-        (dot(b.delta, b.delta) - b.radius * b.radius - power) / (2.0 * apart) - share,
-        between / apart,
-      );
-      // How deep the wall cuts into this bubble's circle. One that misses it is no wall at all,
-      // and a shallow cut gets corners only as round as it is deep, so it doesn't pull in the
-      // outline beside it.
       let depth = radius - ((apart * apart - b.radius * b.radius + radius * radius) / (2.0 * apart)
         - share);
       if (depth <= 0.0) {
         continue;
       }
+      // The wall: where the two powers are equal, found by its distance over its gradient,
+      // which holds as well for two bubbles found in differently bent spaces.
+      let grad = mineG - toWorld(b.delta, b.spared, w);
+      let len = max(length(grad), 1e-6);
+      let wall = Inside(
+        0.5 * (dot(b.delta, b.delta) - b.radius * b.radius - power) / len - share,
+        grad / len,
+      );
       edge = smin(edge, wall, ROUNDING * min(0.3 * rim, depth));
       shape = smin(shape, wall, ROUNDING * min(rim, 2.0 * depth));
     }
@@ -390,37 +599,57 @@ fn shade(pos: vec2f, w: Warp) -> Shaded {
     if (power < 0.0) {
       outline = edge;
     }
+
+    if (outline.d > -4.0 * px) {
+      // The lens: its slope bends the view inwards; where walls meet (and so the gradient fades)
+      // it flattens.
+      let bend = slopeAt(shape.d, rim) * shape.g;
+      drop = backdrop(pos + u.refraction * bend * unit);
+
+      // The mirrored neighbour: what shows of it is its dark edge, a faint second outline that
+      // parts from this one where the two circles cross (where the wall between them ends) and
+      // curves away inside the rim as their outlines part outside it. Its body and the water
+      // round it are both the backdrop, and look alike. Along the wall the circle lies beyond the
+      // outline, and the reflection deep inside the neighbour.
+      if (mirrors && thereIn > -1e8) {
+        let them = circle(there, w);
+        // Lengths out there show MIRROR times shorter here, but the line keeps its width, as the
+        // rim's curve spreads it, and its edge is blurred by GHOST_BLUR pixels here, as it gets
+        // no pixel filter.
+        let along = max(them.d, 0.0) / (MIRROR * lineWidth);
+        let line = clamp(u.outline * exp(-along * along), 0.0, 1.0)
+          * normalCdf(them.d / (GHOST_BLUR * MIRROR * px));
+        let fresnel = 1.0 - smoothstep(0.0, 1.0, reach);
+        // An edge that runs alongside this rim, as two bubbles' do where they touch, shows as a
+        // long, even arc; one that leaves at a steep angle, as at the end of a wall, would show
+        // only as a short tick, which reads as a crack, so it fades.
+        let alongside = smoothstep(0.5, 0.95, -dot(them.g, own.g));
+        ghost = u.reflection * fresnel * alongside * line;
+      }
+
+      // A bubble floating inside this one: its own lens, seen through this one's.
+      if (floaterIn > -1e8) {
+        let f = circle(floater, w);
+        if (f.d > -4.0 * px) {
+          let fRim = max(min(u.rim, floater.radius), px);
+          let seen = darken(
+            backdrop(pos + u.refraction * (bend + slopeAt(f.d, fRim) * f.g) * unit),
+            f.d,
+            lineWidth,
+          );
+          drop = mix(drop, seen, normalCdf(f.d / (EDGE_BLUR * px)));
+          near = f.d < 3.0 * lineWidth + 3.0 * px;
+        }
+      }
+
+      drop = darken(drop, outline.d, lineWidth);
+    }
   }
-  outline = unwarp(outline, w);
-  shape = unwarp(shape, w);
 
-  let lineWidth = max(u.line, px);
-  if (owner != NONE && outline.d > -4.0 * px) {
-    // The lens: flat inside the rim, then curving down to the outline. The sine of its slope
-    // runs from 0 to the contact angle's across the rim: evenly for a circular arc, or eased in
-    // and out (smootherstep) for a squircle's corner, which has no visible start or end. The
-    // slope bends the view inwards; where walls meet (and so the gradient fades) it flattens.
-    let t = 1.0 - clamp(shape.d / rim, 0.0, 1.0);
-    let eased = t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
-    let s = mix(t, eased, u.smoothing) * CONTACT_SIN;
-    let slope = s / sqrt(1.0 - s * s);
-    drop = backdrop(pos + u.refraction * slope * shape.g * unit);
-
-    // The dark line on the outline, deeper and more saturated than what it darkens: a
-    // half-Gaussian, at full strength on the outline and fading inwards.
-    let along = max(outline.d, 0.0) / lineWidth;
-    let dark = exp(-along * along);
-    drop = mix(drop, drop * drop * 0.12, clamp(u.outline * dark, 0.0, 1.0));
-  }
-
-  // The meniscus' bright fringe just outside every outline, and the gaps between pressed drops.
-  let away = max(-outline.d, 0.0);
-  let fringe = u.glow * exp(-away / max(u.glowWidth, px));
-  let water = here * (1.0 + 1.5 * fringe) + 0.02 * fringe;
-  let color = mix(water, drop, normalCdf(outline.d / (EDGE_BLUR * px)));
-
-  let near = outline.d > -4.0 * px && outline.d < 3.0 * lineWidth + 3.0 * px;
-  return Shaded(color, near);
+  let cover = normalCdf(outline.d / (EDGE_BLUR * px));
+  let color = mix(here, drop, cover);
+  near = near || (outline.d > -4.0 * px && outline.d < 3.0 * lineWidth + 3.0 * px);
+  return Shaded(color, near, ghost * cover);
 }
 
 @fragment
@@ -430,7 +659,7 @@ fn fs(@builtin(position) position: vec4f) -> @location(0) vec4f {
   let w = warp(world - u.period * floor(world / u.period));
   // Away from outlines everything is smooth and one sample is the filtered colour; near them,
   // the filter's every tap.
-  let centre = shade(position.xy, w);
+  let centre = shade(position.xy, w, true);
   var color = centre.color;
   if (centre.near) {
     var taps = TAPS;
@@ -439,10 +668,18 @@ fn fs(@builtin(position) position: vec4f) -> @location(0) vec4f {
       // Over a pixel the warp is as good as linear (a first-order step is off by a thousandth of
       // a pixel), so the taps step it rather than evaluate the noise again.
       let o = FILTER_SPREAD * taps[k];
-      let q = w.q + (w.dx * o.x + w.dy * o.y) * px;
-      color += shade(position.xy + o, Warp(q, w.dx, w.dy)).color;
+      let shift = (w.dx * o.x + w.dy * o.y) * px;
+      let tap = Warp(w.q + shift, w.moved + shift - o * px, w.dx, w.dy);
+      color += shade(position.xy + o, tap, false).color;
     }
     color /= ${TAPS.length}.0;
+  }
+  // A reflected outline: the darkening of an outline (see \`darken\`), as much as it shows.
+  color = mix(color, color * color * 0.12, centre.ghost);
+  if (u.grain > 0.0) {
+    var lab = linearToOklab(color);
+    lab.x += u.grain * GRAIN * grainAt(position.xy);
+    color = oklabToLinear(lab);
   }
   let rgb = linearToSrgb(clamp(color, vec3f(0.0), vec3f(1.0))) + dither(position.xy) / 255.0;
   return vec4f(rgb, 1.0);
@@ -476,12 +713,13 @@ export class GlassBubbles implements ShaderRenderer<GlassBubblesSettings> {
   readonly #uniforms: UniformBuffer<typeof PARAM_FIELDS>;
   readonly #pass: FullscreenPass;
   readonly #layout: GPUBindGroupLayout;
+  // Where every bubble is this frame, from how each moves (see COMPUTE).
+  readonly #place: ComputeKernel;
+  readonly #placeLayout: GPUBindGroupLayout;
   #bindGroup: GPUBindGroup | null = null;
+  #placeGroup: GPUBindGroup | null = null;
   #storage: GPUBuffer[] = [];
-  // Per bubble, two vec4s: (x, y, radius, orbit radius) at rest, and (orbit phase, turns, 0, 0);
-  // and where each is this frame, (x, y, radius, 0), which the shader reads.
-  #motion = new Float32Array(0);
-  #centres = new Float32Array(4);
+  #count = 0;
   // The browser parses each stop's colour (any CSS colour) into a probe's computed style.
   readonly #probes = new ColorProbes(STOP_KEYS);
   #settings: GlassBubblesSettings | null = null;
@@ -514,6 +752,19 @@ export class GlassBubbles implements ShaderRenderer<GlassBubblesSettings> {
       code: FRAGMENT,
       bindGroupLayouts: [this.#layout],
     });
+    this.#placeLayout = device.createBindGroupLayout({
+      label: `${label} placing`,
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
+        { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: storage },
+        { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
+      ],
+    });
+    this.#place = new ComputeKernel(device, {
+      label: `${label} placing`,
+      code: COMPUTE,
+      bindGroupLayouts: [this.#placeLayout],
+    });
   }
 
   update(settings: GlassBubblesSettings) {
@@ -529,11 +780,11 @@ export class GlassBubbles implements ShaderRenderer<GlassBubblesSettings> {
       refraction,
       rim,
       smoothing,
+      reflection,
       gap,
       line,
       outline,
-      glow,
-      glowWidth,
+      grain,
     } = settings;
 
     // Lay the bubbles out again only when their layout changes, and bin them again only when
@@ -544,14 +795,23 @@ export class GlassBubbles implements ShaderRenderer<GlassBubblesSettings> {
       this.#packed = packed;
       this.#binned = "";
     }
-    // A bin must hold every bubble whose fringe can reach it, or whose walls can shape a lens
-    // there: within two rims of its outline, or for a small bubble, whose walls cut no deeper
-    // than it is wide, within a few of its radii.
-    const margin = GLOW_REACH * glowWidth + gap + line;
-    const binned = JSON.stringify([this.#packed, drift, rim, gap, margin]);
+    // A bin must hold every bubble whose walls can shape a lens there: within two rims of its
+    // outline, or for a small bubble, whose walls cut no deeper than it is wide, within a few of
+    // its radii, and further by as much as the noise can stretch it, since it is spared most of
+    // that. And every big one that a big rim there can mirror, as far off as the noise stretches
+    // the reflection's reach.
+    const stretch = Math.max(noise, 0) * NOISE_STRETCH;
+    const mirrored = (1 + MIRROR) * MIRROR_DEPTH * (1 + stretch) * rim;
+    const binned = JSON.stringify([this.#packed, drift, rim, gap, line, stretch]);
     if (binned !== this.#binned) {
+      const walls = (r: number) => Math.min(2 * rim, 5 * r + 2 * gap);
       this.#upload(
-        binBubbles(this.#bubbles, drift, (r) => margin + Math.min(2 * rim, 5 * r + 2 * gap)),
+        binBubbles(
+          this.#bubbles,
+          drift,
+          (b) =>
+            gap + line + (b.big ? Math.max(walls(b.r), mirrored) : walls(b.r) + stretch * b.r),
+        ),
       );
       this.#binned = binned;
     }
@@ -563,14 +823,14 @@ export class GlassBubbles implements ShaderRenderer<GlassBubblesSettings> {
       refraction,
       rim,
       smoothing: Math.min(Math.max(smoothing, 0), 1),
+      reflection: Math.min(Math.max(reflection, 0), 1),
       noiseCells,
       noiseAmp: Math.max(noise, 0) * NOISE_AMP * (PERIOD / noiseCells),
       seed: Math.abs(Math.round(seed)) % 65536,
       gap,
       line,
       outline,
-      glow,
-      glowWidth,
+      grain: Math.max(grain, 0),
     });
     this.#probes.set(
       Object.fromEntries(
@@ -581,24 +841,40 @@ export class GlassBubbles implements ShaderRenderer<GlassBubblesSettings> {
 
   #upload({ bubbles, ranges, indices }: ReturnType<typeof binBubbles>) {
     for (const buffer of this.#storage) buffer.destroy();
-    this.#motion = bubbles;
-    // Storage bindings can't be empty.
-    this.#centres = new Float32Array(Math.max(bubbles.length / 2, 4));
-    this.#storage = [this.#centres, ranges, indices].map((data, i) => {
+    this.#count = bubbles.length / 8;
+    // How each bubble moves; where each is this frame, which the compute pass writes (one vec4
+    // each); and the bins. Storage bindings can't be empty.
+    const [motion, placed, bins, binned] = [
+      bubbles,
+      new Float32Array(Math.max(this.#count * 4, 4)),
+      ranges,
+      indices,
+    ].map((data, i) => {
       const buffer = this.#device.createBuffer({
-        label: `glass bubbles ${["bubbles", "bins", "indices"][i]}`,
+        label: `glass bubbles ${["motion", "bubbles", "bins", "indices"][i]}`,
         size: Math.max(data.byteLength, 16),
         usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
       });
       this.#device.queue.writeBuffer(buffer, 0, data);
       return buffer;
     });
+    this.#storage = [motion, placed, bins, binned];
+    const uniforms = { binding: 0, resource: { buffer: this.#uniforms.buffer } };
+    this.#placeGroup = this.#device.createBindGroup({
+      label: "glass bubbles placing",
+      layout: this.#placeLayout,
+      entries: [
+        uniforms,
+        { binding: 1, resource: { buffer: motion } },
+        { binding: 2, resource: { buffer: placed } },
+      ],
+    });
     this.#bindGroup = this.#device.createBindGroup({
       label: "glass bubbles",
       layout: this.#layout,
       entries: [
-        { binding: 0, resource: { buffer: this.#uniforms.buffer } },
-        ...this.#storage.map((buffer, i) => ({ binding: i + 1, resource: { buffer } })),
+        uniforms,
+        ...[placed, bins, binned].map((buffer, i) => ({ binding: i + 1, resource: { buffer } })),
       ],
     });
   }
@@ -623,7 +899,7 @@ export class GlassBubbles implements ShaderRenderer<GlassBubblesSettings> {
   draw(encoder: GPUCommandEncoder, target: Target, phase: number) {
     const stops = this.#stops();
     const settings = this.#settings;
-    if (!stops || !settings || !this.#bindGroup) {
+    if (!stops || !settings || !this.#bindGroup || !this.#placeGroup) {
       clearTarget(encoder, target);
       return false;
     }
@@ -657,22 +933,20 @@ export class GlassBubbles implements ShaderRenderer<GlassBubblesSettings> {
       gradientOrigin,
       gradientAxis,
       resolution: [width, height],
+      // The grain's size is given for a frame 1080 pixels on its shorter side, so a larger
+      // frame has the same grain, only sharper.
+      grainSize: (Math.max(settings.grainSize, 0) * Math.min(width, height)) / 1080,
+      // Wrapped, so phase 1 draws exactly what phase 0 does.
+      time: phase - Math.floor(phase),
     });
     this.#uniforms.upload();
 
-    // Where every bubble is: each orbits its place a whole number of times a cycle. Once a frame
-    // here rather than for every bubble a pixel looks at. The phase is wrapped, so phase 1 draws
-    // exactly what phase 0 does.
-    const time = phase - Math.floor(phase);
-    const motion = this.#motion;
-    const centres = this.#centres;
-    for (let i = 0, j = 0; i < motion.length; i += 8, j += 4) {
-      const angle = 2 * Math.PI * (motion[i + 4] + motion[i + 5] * time);
-      centres[j] = motion[i] + motion[i + 3] * Math.cos(angle);
-      centres[j + 1] = motion[i + 1] + motion[i + 3] * Math.sin(angle);
-      centres[j + 2] = motion[i + 2];
-    }
-    this.#device.queue.writeBuffer(this.#storage[0], 0, centres);
+    // Where every bubble is, once a frame rather than for every bubble a pixel looks at.
+    this.#place.dispatch(
+      encoder,
+      [this.#placeGroup],
+      linearWorkgroups(this.#device, this.#count, 64),
+    );
     this.#pass.draw(encoder, target, [this.#bindGroup]);
     return true;
   }
