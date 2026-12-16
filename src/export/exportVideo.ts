@@ -1,24 +1,11 @@
-// Dev only: renders whole cycles of the mesh gradient offscreen and streams them, frame by frame,
-// to the dev server (vite/videoExport.ts), whose ffmpeg writes them as one of EXPORT_FORMATS.
+// Dev only: renders whole cycles of any shader (src/shaders) offscreen and streams them, frame by
+// frame, to the dev server (vite/videoExport.ts), whose ffmpeg writes them as one of EXPORT_FORMATS.
 // ffmpeg also decodes what it wrote and measures every frame against the one sent; the result
 // comes back as `check`.
 // The settings the frames were rendered from are saved next to the video, to render it again.
 import { getDevice, textureTarget } from "../gpu/index.ts";
-import {
-  ColorProbes,
-  MeshGradient,
-  parseSpeed,
-  SHADER_TUNING,
-  type ColorProps,
-  type ShaderTuning,
-} from "../meshGradient.ts";
+import type { ShaderDefinition, ShaderSettings } from "../shaders/index.ts";
 import { Gbrp10Packer } from "./gbrp10.ts";
-
-/** The `Shader` props that decide what the video shows. */
-export interface ExportSettings extends ColorProps {
-  speed: string;
-  tuning?: Partial<ShaderTuning>;
-}
 
 /** The formats the dev server (vite/videoExport.ts) writes, by its ids for them. */
 export type ExportFormat = "prores" | "h264" | "png";
@@ -82,28 +69,22 @@ const call = async <T = void>(path: string, init: RequestInit = {}) => {
   return (response.status === 204 ? undefined : await response.json()) as T;
 };
 
-export const exportVideo = async (
-  settings: ExportSettings,
+/** Renders whole cycles of `shader` with `settings` and has the dev server write them. */
+export const exportVideo = async <S extends ShaderSettings>(
+  shader: ShaderDefinition<S>,
+  settings: S,
   { format = "prores", width, height, fps, cycles = 1, onProgress, signal }: ExportOptions,
 ): Promise<ExportResult> => {
   const started = performance.now();
   // Frame `perCycle` would be frame 0 again, so the cycle is exactly `perCycle` frames long.
-  const perCycle = Math.max(1, Math.round(parseSpeed(settings.speed) * fps));
+  const perCycle = Math.max(1, Math.round(settings.cycle * fps));
   const frames = perCycle * cycles;
-  const tuning = { ...SHADER_TUNING, ...settings.tuning };
-
-  const probes = new ColorProbes();
-  probes.set(settings);
-  const colors = probes.read();
-  probes.remove();
-  if (!colors) throw new Error("color and color2 must be valid CSS colours");
 
   const device = await getDevice();
   device.pushErrorScope("out-of-memory");
   device.pushErrorScope("validation");
-  const mesh = new MeshGradient(device);
-  mesh.setTuning(tuning);
-  mesh.setColors(colors);
+  const renderer = shader.create(device);
+  renderer.update(settings);
   // Full float precision here; the packer rounds to 10 bits.
   const texture = device.createTexture({
     label: "export frame",
@@ -115,9 +96,11 @@ export const exportVideo = async (
   const packer = new Gbrp10Packer(device, texture);
 
   const phase = (frame: number) => (frame % perCycle) / perCycle;
+  // Whether the settings could be drawn, which they can't while a colour is invalid.
+  let drawn = true;
   const render = (frame: number) => {
     const encoder = device.createCommandEncoder();
-    mesh.draw(encoder, target, phase(frame));
+    drawn = renderer.draw(encoder, target, phase(frame));
     packer.encode(encoder);
     device.queue.submit([encoder.finish()]);
     return packer.read();
@@ -132,11 +115,12 @@ export const exportVideo = async (
   try {
     const error = errors.find((e) => e !== null);
     if (error) throw new Error(`GPU: ${error.message}`);
+    if (!drawn) throw new Error(`${shader.label} can't draw these settings: check its colours`);
 
     ({ id } = await call<{ id: string }>("start", {
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
-        name: "mesh-gradient",
+        name: shader.id,
         format,
         width,
         height,
@@ -144,15 +128,10 @@ export const exportVideo = async (
         frames,
         // Everything the frames depend on, to render them again.
         render: {
-          props: {
-            color: settings.color,
-            color2: settings.color2,
-            background: settings.background,
-            speed: settings.speed,
-          },
-          tuning,
-          // As the shader got them: the browser's parse of the props, sRGB channels 0–1.
-          colors,
+          shader: shader.id,
+          settings,
+          // What the shader made of them, such as colours as the browser parsed them.
+          resolved: renderer.resolved?.(),
           cycles,
           framesPerCycle: perCycle,
           phase: "frame k is drawn at phase (k mod framesPerCycle) / framesPerCycle",
@@ -187,7 +166,7 @@ export const exportVideo = async (
   } finally {
     // A frame may still be rendering if sending failed.
     await pixels.catch(() => {});
-    mesh.destroy();
+    renderer.destroy();
     packer.destroy();
     texture.destroy();
   }

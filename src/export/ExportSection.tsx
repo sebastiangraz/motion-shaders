@@ -1,7 +1,8 @@
 import { Select } from "@grui/core";
 import { useState } from "react";
-import { Field, NumberField, type Settings } from "../tuning.tsx";
-import styles from "../tuning.module.css";
+import { Field, NumberField, Section } from "../panel.tsx";
+import styles from "../panel.module.css";
+import type { ShaderDefinition, ShaderSettings } from "../shaders/index.ts";
 import {
   EXPORT_FORMATS,
   exportVideo,
@@ -32,8 +33,17 @@ const summary = (r: ExportResult) => {
   return `${name} · ${r.format} · ${size} · ${check} · ${Math.round(r.seconds)} s`;
 };
 
-/** Dev only: renders whole cycles of the current settings and has the dev server encode them. */
-export const ExportSection = ({ settings }: { settings: Settings }) => {
+/**
+ * Dev only: renders whole cycles of the current shader and settings and has the dev server encode
+ * them. Its own options are the same for every shader.
+ */
+export const ExportSection = <S extends ShaderSettings>({
+  shader,
+  settings,
+}: {
+  shader: ShaderDefinition<S>;
+  settings: S;
+}) => {
   const [format, setFormat] = useState<ExportFormat>("prores");
   const [size, setSize] = useState("1920x1080");
   const [fps, setFps] = useState(60);
@@ -49,13 +59,8 @@ export const ExportSection = ({ settings }: { settings: Settings }) => {
     const started = performance.now();
     try {
       const result = await exportVideo(
-        {
-          color: settings.color,
-          color2: settings.color2,
-          background: settings.background,
-          speed: `${settings.cycle}s`,
-          tuning: settings.tuning,
-        },
+        shader,
+        settings,
         {
           format,
           width,
@@ -86,8 +91,7 @@ export const ExportSection = ({ settings }: { settings: Settings }) => {
   };
 
   return (
-    <section className={styles.section}>
-      <h2 className={styles.heading}>Export</h2>
+    <Section title="Export">
       <Field label="Format" wide>
         {(id) => (
           <Select
@@ -127,6 +131,6 @@ export const ExportSection = ({ settings }: { settings: Settings }) => {
         {job ? "Cancel" : "Export"}
       </button>
       {status && <p className={styles.status}>{status}</p>}
-    </section>
+    </Section>
   );
 };

@@ -1,18 +1,22 @@
-// The mesh gradient: its WGSL, tuning and colour inputs, drawn with ./gpu. `Shader.tsx` shows it
-// on a canvas; the dev-only video export draws it offscreen.
+// The mesh gradient: its WGSL, tuning and renderer, drawn with src/gpu. ./index.ts makes it one of
+// the page's shaders.
 //
 // The WGSL is the WebGL version's GLSL, ported line for line, with two changes:
 // - its pixel coordinates are WebGL's (origin at the bottom left), so the image is unchanged;
 // - every drift that moved in a straight line with time (warp, blend noise, grain, blob orbits)
 //   now goes round a circle at the same speed, closing once per cycle (`drift()`), so the
-//   animation loops seamlessly once per `speed`. Each frame is drawn as before: at the cycle's
+//   animation loops seamlessly once per cycle. Each frame is drawn as before: at the cycle's
 //   start the image is the WebGL version's at time 0, to within float rounding (±1 in 255).
 import {
+  clearTarget,
   defineStruct,
   FullscreenPass,
   UniformBuffer,
   type Target,
-} from "./gpu/index.ts";
+} from "../../gpu/index.ts";
+import { ColorProbes } from "../colors.ts";
+import type { ShaderRenderer } from "../types.ts";
+import type { MeshGradientSettings } from "./index.ts";
 
 export const COLOR_MIX_SPACE = {
   /** Mix raw sRGB channels (legacy; can look muddy / too dark mid-blend). */
@@ -30,10 +34,10 @@ export type ColorMixSpaceId =
 
 /**
  * Central place to tune the mesh gradient. Edit here — no need to touch WGSL literals.
- * (Each value is a uniform of the same name; the `tuning` prop overrides any of them live.)
+ * (Each value is a uniform of the same name; the panel edits the key ones live.)
  */
 export const SHADER_TUNING = {
-  /** Multiplies time from the `speed` prop (higher = faster motion / drift). */
+  /** Multiplies the motion within each cycle (higher = faster motion / drift). */
   animationTimeScale: 1,
 
   /** Domain warp: UV frequency inside simplex (higher = smaller / finer warp cells). */
@@ -401,23 +405,16 @@ fn fs(@builtin(position) position: vec4f) -> @location(0) vec4f {
 }
 `;
 
-type RGB = readonly [number, number, number];
-
-/** The colour props, resolved to sRGB channels in 0–1. */
-export interface MeshColors {
-  color1: RGB;
-  color2: RGB;
-  /** Alpha of the mesh: the geometric mean of the two colours' alphas. */
-  inputAlpha: number;
-  /** Premultiplied later, in the shader; all zero when transparent. */
-  background: readonly [number, number, number, number];
-}
+const COLOR_KEYS = ["color", "color2", "background"] as const;
 
 /** Draws the mesh gradient into any target; one instance per device. */
-export class MeshGradient {
+export class MeshGradient implements ShaderRenderer<MeshGradientSettings> {
   readonly #uniforms: UniformBuffer<typeof PARAM_FIELDS>;
   readonly #pass: FullscreenPass;
   readonly #bindGroup: GPUBindGroup;
+  // The browser parses each colour setting (any CSS colour) into a probe's computed style.
+  readonly #probes = new ColorProbes(COLOR_KEYS);
+  #tuning: ShaderTuning | null = null;
 
   constructor(device: GPUDevice) {
     const label = "mesh gradient";
@@ -444,116 +441,55 @@ export class MeshGradient {
     });
   }
 
-  setTuning(tuning: ShaderTuning) {
-    this.#uniforms.set(tuning);
-  }
-
-  setColors({ color1, color2, inputAlpha, background }: MeshColors) {
-    this.#uniforms.set({ color1, color2, inputAlpha, background });
+  update({ tuning, ...colors }: MeshGradientSettings) {
+    if (tuning !== this.#tuning) {
+      this.#uniforms.set(tuning);
+      this.#tuning = tuning;
+    }
+    this.#probes.set(colors);
   }
 
   /**
-   * Records the frame at `phase` of the cycle (0 at its start, 1 back at the start) into
-   * `target`, replacing what was there. Set the tuning and colours first.
+   * The colours as the shader gets them, or null while either mesh colour is invalid (the
+   * background may be transparent). Read every frame, to follow CSS variables.
    */
+  #colors() {
+    const { color, color2, background } = this.#probes.read();
+    if (!color || !color2) return null;
+    return {
+      color1: color.slice(0, 3),
+      color2: color2.slice(0, 3),
+      // The mesh's alpha: the geometric mean of the two colours' alphas.
+      inputAlpha: Math.sqrt(color[3] * color2[3]),
+      // Premultiplied later, in the shader; all zero when transparent.
+      background: background ?? [0, 0, 0, 0],
+    };
+  }
+
   draw(encoder: GPUCommandEncoder, target: Target, phase: number) {
+    const colors = this.#colors();
+    if (!colors) {
+      clearTarget(encoder, target);
+      return false;
+    }
     const theta = phase * 2 * Math.PI;
     this.#uniforms.set({
+      ...colors,
       resolution: [target.width, target.height],
       orbit: [Math.sin(theta), 1 - Math.cos(theta)],
     });
     this.#uniforms.upload();
     this.#pass.draw(encoder, target, [this.#bindGroup]);
+    return true;
+  }
+
+  /** The colours as the shader got them: the browser's parse of the settings, sRGB channels 0–1. */
+  resolved() {
+    return { colors: this.#colors() };
   }
 
   destroy() {
     this.#uniforms.destroy();
-  }
-}
-
-/** Seconds per cycle from a `speed` such as "35s" or "800ms". */
-export const parseSpeed = (speed: string): number => {
-  const match = speed.match(/([\d.]+)\s*(ms|s)?/);
-  if (!match) return 60;
-  const value = parseFloat(match[1]);
-  if (match[2] === "ms") return value / 1000;
-  return value;
-};
-
-const PROBE_STYLE =
-  "visibility:hidden;position:fixed;top:0;left:0;width:1px;height:1px;overflow:hidden;pointer-events:none";
-
-type ParsedColor = { rgb: RGB; a: number };
-
-const parseBgColor = (raw: string): ParsedColor | null => {
-  if (!raw || raw === "transparent" || raw === "rgba(0, 0, 0, 0)") {
-    return null;
-  }
-  const match = raw.match(/[\d.]+/g);
-  if (!match || match.length < 3) return null;
-  const rgb: RGB = [
-    parseFloat(match[0]) / 255,
-    parseFloat(match[1]) / 255,
-    parseFloat(match[2]) / 255,
-  ];
-  const a = match.length >= 4 ? parseFloat(match[3]) : 1;
-  return { rgb, a: Number.isFinite(a) ? Math.min(1, Math.max(0, a)) : 1 };
-};
-
-export interface ColorProps {
-  color: string;
-  color2: string;
-  /** Shows wherever the mesh fades out; may be transparent. */
-  background: string;
-}
-
-const COLOR_KEYS = ["color", "color2", "background"] as const;
-
-/**
- * Resolves the colour props (any CSS colour) through the browser, as the computed background
- * colours of hidden probe elements. Reading them again picks up CSS variables that changed.
- */
-export class ColorProbes {
-  readonly #probes = COLOR_KEYS.map(() => {
-    const probe = document.createElement("div");
-    probe.style.cssText = PROBE_STYLE;
-    document.body.appendChild(probe);
-    return probe;
-  });
-  #props: Partial<ColorProps> = {};
-  #raw = "";
-  #colors: MeshColors | null = null;
-
-  set(props: ColorProps) {
-    COLOR_KEYS.forEach((key, i) => {
-      if (props[key] !== this.#props[key]) {
-        this.#probes[i].style.backgroundColor = props[key];
-        this.#props[key] = props[key];
-      }
-    });
-  }
-
-  /** The current colours, or null while either mesh colour is invalid (the background may be transparent). */
-  read(): MeshColors | null {
-    const raw = this.#probes.map((probe) => getComputedStyle(probe).backgroundColor);
-    const key = raw.join("|");
-    if (key === this.#raw) return this.#colors;
-    this.#raw = key;
-
-    const [c1, c2, bg] = raw.map(parseBgColor);
-    this.#colors =
-      c1 && c2
-        ? {
-            color1: c1.rgb,
-            color2: c2.rgb,
-            inputAlpha: Math.sqrt(c1.a * c2.a),
-            background: bg ? [...bg.rgb, bg.a] : [0, 0, 0, 0],
-          }
-        : null;
-    return this.#colors;
-  }
-
-  remove() {
-    for (const probe of this.#probes) probe.remove();
+    this.#probes.remove();
   }
 }
