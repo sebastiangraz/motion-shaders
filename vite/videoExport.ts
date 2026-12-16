@@ -1,13 +1,15 @@
-// Dev-server endpoints for src/export/exportVideo.ts. Raw frames posted by the page are piped
-// into a local ffmpeg, which writes lossless 10-bit HEVC (x265, RGB planes, no chroma
-// subsampling) to an mp4. When the page is done, the file is decoded again and each frame's
-// SHA-256 sent back, so the page can check the round trip against what it sent.
+// Dev-server endpoints for src/export/exportVideo.ts. Raw 10-bit RGB frames posted by the page
+// are piped into a local ffmpeg, which writes ProRes 4444 XQ (10-bit 4:4:4) to a .mov. The same
+// ffmpeg run decodes what it encoded and measures each frame's PSNR against the frame the page
+// sent. Next to the video goes a JSON file with the settings it was rendered from (so it can be
+// rendered again, in any format) and the check's results.
 //
-// ffmpeg 5.1 or newer, with libx265, is found on PATH; or set FFMPEG to its path.
-import { spawn } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
+// Needs ffmpeg 7 or newer, for its loopback decoders (tested with 9.1): found on PATH, or set
+// FFMPEG to its path.
+import { execFile, spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdir, rm, stat } from "node:fs/promises";
+import { mkdir, rm, stat, writeFile } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import path from "node:path";
 import type { Plugin } from "vite";
@@ -15,18 +17,17 @@ import type { Plugin } from "vite";
 const FFMPEG = process.env.FFMPEG ?? "ffmpeg";
 /** An export with no frame for this long is given up, its ffmpeg stopped and its file deleted. */
 const IDLE_MS = 60_000;
-const PRESETS = [
-  "ultrafast",
-  "superfast",
-  "veryfast",
-  "faster",
-  "fast",
-  "medium",
-  "slow",
-  "slower",
-  "veryslow",
-  "placebo",
-];
+/**
+ * Lowest acceptable PSNR (dB) of any frame. ProRes 4444 XQ of the mesh gradient measures about
+ * 50 dB on average, its loss all in the finest grain; 45 leaves room for frames with more grain.
+ */
+const MIN_PSNR = 45;
+
+// The frames are sRGB, full range; ProRes stores YUV 4:4:4 with the Rec. 709 matrix, video range.
+const SRGB = "range=pc:color_primaries=bt709:color_trc=iec61966-2-1:colorspace=gbr";
+const SCALE_FLAGS = "flags=accurate_rnd+full_chroma_int";
+const TO_YUV = `scale=out_color_matrix=bt709:out_range=tv:${SCALE_FLAGS},format=yuv444p10le`;
+const TO_RGB = `scale=in_color_matrix=bt709:in_range=tv:out_range=pc:${SCALE_FLAGS},format=gbrp10le`;
 
 class HttpError extends Error {
   status: number;
@@ -62,53 +63,88 @@ const ffmpeg = (args: string[]) => {
   return { proc, done };
 };
 
-const encodeArgs = (
-  { width, height, fps, preset }: StartRequest,
-  file: string,
-) => [
+/** Calls `line` for each line ffmpeg writes to stdout. */
+const onLines = (proc: ReturnType<typeof ffmpeg>["proc"], line: (text: string) => void) => {
+  let partial = "";
+  proc.stdout.setEncoding("utf8");
+  proc.stdout.on("data", (text: string) => {
+    const lines = (partial + text).split("\n");
+    partial = lines.pop()!;
+    lines.forEach(line);
+  });
+};
+
+const encodeArgs = ({ width, height, fps }: StartRequest, file: string) => [
   "-loglevel",
   "error",
   // The page's frames, as sent: raw gbrp10le (planar G, B, R; 16-bit little-endian samples).
   ...["-f", "rawvideo", "-pix_fmt", "gbrp10le"],
   ...["-video_size", `${width}x${height}`, "-framerate", String(fps)],
   ...["-i", "pipe:0"],
-  // Tagged full-range sRGB. Set on the frames, because newer ffmpeg (7+) takes the encoder's
-  // colour tags from them and would write "unknown" for raw input.
-  ...["-vf", "setparams=range=pc:color_primaries=bt709:color_trc=iec61966-2-1:colorspace=gbr"],
-  // Lossless HEVC coded as RGB, so no colour conversion touches the samples.
-  ...["-c:v", "libx265", "-preset", preset, "-pix_fmt", "gbrp10le"],
-  ...["-x265-params", "lossless=1:log-level=error"],
-  // hvc1 rather than hev1, which Apple's players need.
-  ...["-tag:v", "hvc1", "-y", file],
+  // To ProRes's YUV. The tags are set on the frames, which newer ffmpeg takes them from.
+  ...["-filter_complex", `[0:v]setparams=${SRGB},${TO_YUV}[enc]`],
+  ...["-map", "[enc]", "-c:v", "prores_ks", "-profile:v", "4444xq"],
+  ...["-vendor", "apl0", "-y", file],
+  // Decode what was encoded and compare it, back in RGB, with what was sent: one line of
+  // PSNR per frame on stdout.
+  ...["-dec", "0:0", "-filter_complex"],
+  `[dec:0]${TO_RGB}[decoded];[0:v]format=gbrp10le[sent];[decoded][sent]psnr=stats_file=-[cmp]`,
+  ...["-map", "[cmp]", "-f", "null", "-"],
 ];
 
-/** Decodes `file` to gbrp10le, which is the HEVC decoder's own output for it, and hashes each frame. */
-const decodedFrameHashes = async (file: string, frameBytes: number) => {
+/** Reads the finished file back: how many frames it holds, and ffmpeg's description of it. */
+const readBack = async (file: string) => {
+  // One line per packet, read without decoding; every ProRes frame is one packet.
   const { proc, done } = ffmpeg([
-    ...["-loglevel", "info", "-i", file, "-map", "0:v:0"],
-    ...["-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "gbrp10le"],
-    "pipe:1",
+    ...["-loglevel", "info", "-i", file, "-map", "0:v:0", "-c", "copy", "-f", "framecrc", "-"],
   ]);
-  const hashes: string[] = [];
-  let hash = createHash("sha256");
-  let filled = 0;
-  for await (const chunk of proc.stdout as AsyncIterable<Buffer>) {
-    for (let offset = 0; offset < chunk.length; ) {
-      const n = Math.min(chunk.length - offset, frameBytes - filled);
-      hash.update(chunk.subarray(offset, offset + n));
-      offset += n;
-      filled += n;
-      if (filled === frameBytes) {
-        hashes.push(hash.digest("hex"));
-        hash = createHash("sha256");
-        filled = 0;
-      }
-    }
-  }
+  let frames = 0;
+  onLines(proc, (line) => {
+    if (line.trim() && !line.startsWith("#")) frames++;
+  });
   const log = await done;
-  if (filled) hashes.push(`${filled} bytes left over`);
-  const stream = log.match(/Stream #0:0.*?: Video: (.*)/)?.[1] ?? "";
-  return { hashes, stream };
+  return { frames, stream: log.match(/Stream #0:0.*?: Video: (.*)/)?.[1] ?? "" };
+};
+
+let versionChecked: Promise<void> | undefined;
+
+/**
+ * Fails unless FFMPEG is ffmpeg 7 or newer, which the check needs (its `-dec`); an older one would
+ * fail on that option. Development builds ("N-…" or a git hash) are taken as new enough.
+ */
+const checkVersion = () =>
+  (versionChecked ??= new Promise<void>((resolve, reject) =>
+    execFile(FFMPEG, ["-version"], (error, stdout) => {
+      const version = /^ffmpeg version (\S+)/.exec(stdout)?.[1];
+      if (error || !version) {
+        versionChecked = undefined;
+        return reject(new Error(`could not run ${FFMPEG}: ${error?.message ?? stdout}`));
+      }
+      const major = /^n?(\d+)\./.exec(version)?.[1];
+      if (major && Number(major) < 7) {
+        versionChecked = undefined;
+        return reject(
+          new Error(
+            `ffmpeg ${version} is too old: the export needs 7 or newer. Put a newer one first ` +
+              `on PATH, or set FFMPEG to its path (found: ${FFMPEG}).`,
+          ),
+        );
+      }
+      resolve();
+    }),
+  ));
+
+/** The commit the export was rendered from, and whether the code had changed since. */
+const codeVersion = async (cwd: string) => {
+  const git = (args: string[]) =>
+    new Promise<string>((resolve) =>
+      execFile("git", args, { cwd }, (error, stdout) => resolve(error ? "" : stdout.trim())),
+    );
+  const [commit, changes] = await Promise.all([
+    git(["rev-parse", "--short", "HEAD"]),
+    git(["status", "--porcelain"]),
+  ]);
+  return commit ? { commit, uncommittedChanges: changes !== "" } : null;
 };
 
 interface StartRequest {
@@ -117,7 +153,8 @@ interface StartRequest {
   height: number;
   fps: number;
   frames: number;
-  preset: string;
+  /** What the page rendered the frames from, saved in the settings file. */
+  render: Record<string, unknown>;
 }
 
 const count = (n: unknown, max: number) =>
@@ -134,20 +171,41 @@ const parseStart = (body: unknown): StartRequest => {
     typeof b.fps === "number" &&
     b.fps > 0 &&
     b.fps <= 1000 &&
-    PRESETS.includes(b.preset!);
+    typeof b.render === "object" &&
+    b.render !== null;
   if (!ok) throw new HttpError(400, `bad export: ${JSON.stringify(body)}`);
   return b as StartRequest;
 };
 
 interface Session {
+  request: StartRequest;
   file: string;
   frameBytes: number;
-  frames: number;
   received: number;
+  /** PSNR (dB) of each frame encoded so far; Infinity where identical. */
+  psnr: number[];
   proc: ReturnType<typeof ffmpeg>["proc"];
   done: Promise<string>;
   idle?: ReturnType<typeof setTimeout>;
 }
+
+/** The check of a finished export, as the page and the settings file get it. */
+const checkResult = (psnr: number[], frames: number, framesInFile: number) => {
+  const framesBelow = psnr.flatMap((p, frame) => (p < MIN_PSNR ? [frame] : []));
+  const finite = psnr.filter(Number.isFinite);
+  // JSON has no Infinity: null stands for "identical to what was sent".
+  const db = (n: number) => (Number.isFinite(n) ? Math.round(n * 100) / 100 : null);
+  return {
+    passed:
+      framesBelow.length === 0 && psnr.length === frames && framesInFile === frames,
+    threshold: MIN_PSNR,
+    minPsnr: db(psnr.reduce((min, p) => Math.min(min, p), Infinity)),
+    meanPsnr: db(finite.reduce((sum, p) => sum + p, 0) / finite.length),
+    framesBelow,
+    framesMeasured: psnr.length,
+    framesInFile,
+  };
+};
 
 const readBody = async (req: IncomingMessage) => {
   const chunks: Buffer[] = [];
@@ -173,8 +231,11 @@ export const videoExport = ({ dir = "exports" } = {}): Plugin => ({
   name: "video-export",
   apply: "serve",
   configureServer(server) {
-    const outDir = path.resolve(server.config.root, dir);
+    const root = server.config.root;
+    const outDir = path.resolve(root, dir);
     const sessions = new Map<string, Session>();
+    const log = (message: string) =>
+      server.config.logger.info(`[video-export] ${message}`);
 
     const session = (id: string | null) => {
       const s = id ? sessions.get(id) : undefined;
@@ -206,11 +267,12 @@ export const videoExport = ({ dir = "exports" } = {}): Plugin => ({
     > = {
       async start(req) {
         const request = parseStart(JSON.parse(await readBody(req)));
+        await checkVersion();
         await mkdir(outDir, { recursive: true });
         const { name, width, height, fps } = request;
         const file = path.join(
           outDir,
-          `${name}-${timestamp()}-${width}x${height}-${fps}fps.mp4`,
+          `${name}-${timestamp()}-${width}x${height}-${fps}fps.mov`,
         );
         const { proc, done } = ffmpeg(encodeArgs(request, file));
         // Fails here, rather than on the first frame, if ffmpeg cannot be run.
@@ -218,20 +280,25 @@ export const videoExport = ({ dir = "exports" } = {}): Plugin => ({
         // A write after ffmpeg has exited fails as EPIPE; `done` reports why it exited.
         proc.stdin.on("error", () => {});
 
+        const psnr: number[] = [];
+        onLines(proc, (line) => {
+          const value = /psnr_avg:(\S+)/.exec(line)?.[1];
+          if (value) psnr.push(value === "inf" ? Infinity : Number(value));
+        });
+
         const id = randomUUID();
         const s: Session = {
+          request,
           file,
           frameBytes: width * height * 3 * 2,
-          frames: request.frames,
           received: 0,
+          psnr,
           proc,
           done,
         };
         sessions.set(id, s);
         waitForFrames(id, s);
-        server.config.logger.info(
-          `[video-export] ${path.relative(server.config.root, file)}: ${request.frames} frames`,
-        );
+        log(`${path.relative(root, file)}: ${request.frames} frames`);
         return { id, file };
       },
 
@@ -281,15 +348,41 @@ export const videoExport = ({ dir = "exports" } = {}): Plugin => ({
           await rm(s.file, { force: true });
           throw error;
         }
-        const { size } = await stat(s.file);
-        const { hashes, stream } = await decodedFrameHashes(
-          s.file,
-          s.frameBytes,
+        const [{ size }, file, code] = await Promise.all([
+          stat(s.file),
+          readBack(s.file),
+          codeVersion(root),
+        ]);
+        const { width, height, fps, render } = s.request;
+        const check = checkResult(s.psnr, s.received, file.frames);
+        const settingsFile = s.file.replace(/\.mov$/, ".json");
+        await writeFile(
+          settingsFile,
+          JSON.stringify(
+            {
+              video: path.basename(s.file),
+              created: new Date().toISOString(),
+              code,
+              render,
+              output: {
+                format: "ProRes 4444 XQ",
+                width,
+                height,
+                fps,
+                frames: s.received,
+                stream: file.stream,
+              },
+              check,
+            },
+            null,
+            2,
+          ) + "\n",
         );
-        server.config.logger.info(
-          `[video-export] ${path.relative(server.config.root, s.file)}: ${s.received} frames, ${(size / 1e6).toFixed(1)} MB`,
+        log(
+          `${path.relative(root, s.file)}: ${s.received} frames, ${(size / 1e6).toFixed(1)} MB, ` +
+            `PSNR min ${check.minPsnr} dB, check ${check.passed ? "passed" : "FAILED"}`,
         );
-        return { file: s.file, bytes: size, stream, hashes };
+        return { file: s.file, settingsFile, bytes: size, stream: file.stream, check };
       },
 
       async abort(_req, id) {

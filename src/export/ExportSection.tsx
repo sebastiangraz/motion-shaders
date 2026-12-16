@@ -14,10 +14,12 @@ const SIZES = [
 const summary = (r: ExportResult) => {
   const name = r.file.split(/[\\/]/).pop();
   const size = `${(r.bytes / 1e9).toFixed(2)} GB`;
-  const check =
-    r.mismatched.length === 0
-      ? `all ${r.frames} frames decode bit-exact`
-      : `${r.mismatched.length} of ${r.frames} frames differ after decoding`;
+  const { passed, minPsnr, threshold, framesBelow, framesInFile } = r.check;
+  const check = passed
+    ? `all ${r.frames} frames ≥ ${threshold} dB (worst ${minPsnr ?? "∞"} dB)`
+    : framesInFile !== r.frames
+      ? `check FAILED: the file has ${framesInFile} of ${r.frames} frames`
+      : `check FAILED: ${framesBelow.length} of ${r.frames} frames below ${threshold} dB`;
   return `${name} · ${size} · ${check} · ${Math.round(r.seconds)} s`;
 };
 
@@ -55,7 +57,7 @@ export const ExportSection = ({ settings }: { settings: Settings }) => {
             setStatus(
               done < total
                 ? `Frame ${done} of ${total} · ${rate.toFixed(1)} fps`
-                : "Checking the file…",
+                : "Finishing the file…",
             );
           },
         },
@@ -100,7 +102,7 @@ export const ExportSection = ({ settings }: { settings: Settings }) => {
         className={styles.button}
         onClick={() => (job ? job.abort() : void start())}
       >
-        {job ? "Cancel" : "Export lossless video"}
+        {job ? "Cancel" : "Export ProRes 4444 XQ"}
       </button>
       {status && <p className={styles.status}>{status}</p>}
     </section>

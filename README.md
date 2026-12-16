@@ -15,6 +15,8 @@ It draws with WebGPU only (current Chrome), through `src/gpu/`: a shared device,
 
 ## Video export (dev only)
 
-`npm run dev` adds an Export section to the panel. It renders whole cycles offscreen at full float precision, packs each frame to 10-bit RGB on the GPU, and streams the frames through the dev server (`vite/videoExport.ts`) to a local ffmpeg. ffmpeg writes a lossless 10-bit HEVC mp4 (x265, RGB planes, 4:4:4, tagged sRGB) to `exports/`. Then the dev server decodes the file again, and the export checks that every decoded frame is bit-for-bit the frame it sent.
+`npm run dev` adds an Export section to the panel. It renders whole cycles offscreen at full float precision, packs each frame to 10-bit RGB on the GPU, and streams the frames through the dev server (`vite/videoExport.ts`) to a local ffmpeg. ffmpeg writes ProRes 4444 XQ (10-bit 4:4:4, tagged Rec. 709 / sRGB) to a `.mov` in `exports/`, which editors read directly.
 
-ffmpeg 5.1 or newer, built with libx265, must be on `PATH` (or set `FFMPEG` to its path). The video has no alpha, so a see-through `background` comes out over black. Lossless files are large: grain barely compresses. One 20 s cycle at 1920 × 1080, 60 fps takes a few GB.
+ProRes is not lossless, so the same ffmpeg run decodes what it wrote and measures every frame's PSNR against the frame that was sent. The export reports the worst frame and fails its check if any frame is below 45 dB; a typical frame is about 50 dB, with the loss in the finest grain. Next to each video, a `.json` file records the settings it was rendered from (props, full tuning, parsed colours, frames per cycle, commit) and the check's results, so any clip can be rendered again, in any format.
+
+ffmpeg 7 or newer must be on `PATH`, or set `FFMPEG` to its path; the export refuses an older one. The video has no alpha, so a see-through `background` comes out over black. Files run at about 1 Gbit/s at 1920 × 1080, 60 fps: one 20 s cycle is about 2.5 GB.

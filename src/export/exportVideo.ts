@@ -1,6 +1,7 @@
 // Dev only: renders whole cycles of the mesh gradient offscreen and streams them, frame by frame,
-// to the dev server (vite/videoExport.ts), whose ffmpeg writes lossless 10-bit HEVC. The server
-// then decodes the file again, and every decoded frame is checked against the one sent.
+// to the dev server (vite/videoExport.ts), whose ffmpeg writes ProRes 4444 XQ. ffmpeg also decodes
+// what it wrote and measures every frame against the one sent; the result comes back as `check`.
+// The settings the frames were rendered from are saved next to the video, to render it again.
 import { getDevice, textureTarget } from "../gpu/index.ts";
 import {
   ColorProbes,
@@ -24,22 +25,35 @@ export interface ExportOptions {
   fps: number;
   /** Whole cycles to render, 1 by default; the video loops seamlessly either way. */
   cycles?: number;
-  /** x265 preset: slower ones make smaller files. Every preset is lossless. */
-  preset?: string;
   /** Called as ffmpeg accepts frames. */
   onProgress?: (frames: number, total: number) => void;
   signal?: AbortSignal;
 }
 
+/** How closely the decoded video matches the frames sent, as PSNR (dB) on 10-bit RGB. */
+export interface ExportCheck {
+  /** Every frame was measured, the file holds them all, and none is below `threshold`. */
+  passed: boolean;
+  threshold: number;
+  /** null where the decoded frames are identical to those sent. */
+  minPsnr: number | null;
+  meanPsnr: number | null;
+  /** Frames below the threshold. */
+  framesBelow: number[];
+  framesMeasured: number;
+  framesInFile: number;
+}
+
 export interface ExportResult {
   /** Where ffmpeg wrote the video, on the dev server's machine. */
   file: string;
+  /** The settings the video was rendered from, and the check's results, next to it. */
+  settingsFile: string;
   bytes: number;
   frames: number;
   /** ffmpeg's description of the video stream. */
   stream: string;
-  /** Frames whose decoded pixels differ from the ones sent: empty when the round trip is exact. */
-  mismatched: number[];
+  check: ExportCheck;
   seconds: number;
 }
 
@@ -51,27 +65,15 @@ const call = async <T = void>(path: string, init: RequestInit = {}) => {
   return (response.status === 204 ? undefined : await response.json()) as T;
 };
 
-const sha256 = async (bytes: Uint8Array<ArrayBuffer>) =>
-  Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)), (b) =>
-    b.toString(16).padStart(2, "0"),
-  ).join("");
-
 export const exportVideo = async (
   settings: ExportSettings,
-  {
-    width,
-    height,
-    fps,
-    cycles = 1,
-    preset = "medium",
-    onProgress,
-    signal,
-  }: ExportOptions,
+  { width, height, fps, cycles = 1, onProgress, signal }: ExportOptions,
 ): Promise<ExportResult> => {
   const started = performance.now();
   // Frame `perCycle` would be frame 0 again, so the cycle is exactly `perCycle` frames long.
   const perCycle = Math.max(1, Math.round(parseSpeed(settings.speed) * fps));
   const frames = perCycle * cycles;
+  const tuning = { ...SHADER_TUNING, ...settings.tuning };
 
   const probes = new ColorProbes();
   probes.set(settings);
@@ -83,7 +85,7 @@ export const exportVideo = async (
   device.pushErrorScope("out-of-memory");
   device.pushErrorScope("validation");
   const mesh = new MeshGradient(device);
-  mesh.setTuning({ ...SHADER_TUNING, ...settings.tuning });
+  mesh.setTuning(tuning);
   mesh.setColors(colors);
   // Full float precision here; the packer rounds to 10 bits.
   const texture = device.createTexture({
@@ -95,9 +97,10 @@ export const exportVideo = async (
   const target = textureTarget(texture);
   const packer = new Gbrp10Packer(device, texture);
 
+  const phase = (frame: number) => (frame % perCycle) / perCycle;
   const render = (frame: number) => {
     const encoder = device.createCommandEncoder();
-    mesh.draw(encoder, target, (frame % perCycle) / perCycle);
+    mesh.draw(encoder, target, phase(frame));
     packer.encode(encoder);
     device.queue.submit([encoder.finish()]);
     return packer.read();
@@ -115,16 +118,35 @@ export const exportVideo = async (
 
     ({ id } = await call<{ id: string }>("start", {
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ name: "mesh-gradient", width, height, fps, frames, preset }),
+      body: JSON.stringify({
+        name: "mesh-gradient",
+        width,
+        height,
+        fps,
+        frames,
+        // Everything the frames depend on, to render them again.
+        render: {
+          props: {
+            color: settings.color,
+            color2: settings.color2,
+            background: settings.background,
+            speed: settings.speed,
+          },
+          tuning,
+          // As the shader got them: the browser's parse of the props, sRGB channels 0–1.
+          colors,
+          cycles,
+          framesPerCycle: perCycle,
+          phase: "frame k is drawn at phase (k mod framesPerCycle) / framesPerCycle",
+        },
+      }),
     }));
 
-    const sent: string[] = [];
     let upload: Promise<void> = Promise.resolve();
     for (let frame = 0; frame < frames; frame++) {
       const bytes = await pixels;
-      // Render the next frame while this one is hashed, sent and encoded.
+      // Render the next frame while this one is sent and encoded.
       if (frame + 1 < frames) pixels = render(frame + 1);
-      sent.push(await sha256(bytes));
       await upload;
       signal?.throwIfAborted();
       onProgress?.(frame, frames);
@@ -133,24 +155,12 @@ export const exportVideo = async (
     await upload;
     onProgress?.(frames, frames);
 
-    const result = await call<{
-      file: string;
-      bytes: number;
-      stream: string;
-      hashes: string[];
-    }>(`finish?id=${id}`);
-    const decoded = result.hashes;
-    const mismatched = Array.from(
-      { length: Math.max(frames, decoded.length) },
-      (_, frame) => frame,
-    ).filter((frame) => decoded[frame] !== sent[frame]);
-
+    const result = await call<Omit<ExportResult, "frames" | "seconds">>(
+      `finish?id=${id}`,
+    );
     return {
-      file: result.file,
-      bytes: result.bytes,
+      ...result,
       frames,
-      stream: result.stream,
-      mismatched,
       seconds: (performance.now() - started) / 1000,
     };
   } catch (error) {
