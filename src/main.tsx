@@ -1,7 +1,16 @@
-import { useState } from "react";
+import { lazy, Suspense, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { Shader, SHADER_TUNING } from "./Shader.tsx";
 import { Tuning, type Settings } from "./tuning.tsx";
+
+// Dev only, and left out of the build: it needs the dev server's ffmpeg (vite/videoExport.ts).
+const ExportSection = import.meta.env.DEV
+  ? lazy(() =>
+      import("./export/ExportSection.tsx").then((m) => ({
+        default: m.ExportSection,
+      })),
+    )
+  : null;
 
 const App = () => {
   const [settings, setSettings] = useState<Settings>({
@@ -29,7 +38,13 @@ const App = () => {
         onTune={(changes) =>
           setSettings((s) => ({ ...s, tuning: { ...s.tuning, ...changes } }))
         }
-      />
+      >
+        {ExportSection && (
+          <Suspense>
+            <ExportSection settings={settings} />
+          </Suspense>
+        )}
+      </Tuning>
     </>
   );
 };

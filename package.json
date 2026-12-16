@@ -4,10 +4,11 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc && vite build --base=./",
+    "build": "tsc && tsc -p tsconfig.node.json && vite build --base=./",
     "preview": "vite preview --base=./"
   },
   "devDependencies": {
+    "@types/node": "^25.9.13",
     "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
     "typescript": "~7.0.2",

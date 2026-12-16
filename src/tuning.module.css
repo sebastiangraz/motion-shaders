@@ -39,3 +39,26 @@
 .wide {
   grid-column: 1 / -1;
 }
+
+.button {
+  grid-column: 1 / -1;
+  min-height: 2.5rem;
+  padding: 0 1rem;
+  border: none;
+  border-radius: var(--radius);
+  corner-shape: superellipse(1.45);
+  background: var(--fg);
+  color: var(--bg);
+  font: inherit;
+  font-size: 0.875rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.status {
+  grid-column: 1 / -1;
+  font-size: 0.8125rem;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+  color: color-mix(in srgb, var(--fg) 64%, var(--bg));
+}

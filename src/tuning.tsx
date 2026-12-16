@@ -83,7 +83,7 @@ const MIX_SPACES = [
   { value: String(COLOR_MIX_SPACE.OKLAB), label: "Oklab" },
 ];
 
-const Field = ({
+export const Field = ({
   label,
   wide,
   children,
@@ -102,7 +102,7 @@ const Field = ({
 };
 
 // A cleared number field reports null: keep the last value, which the field shows again on blur.
-const NumberField = ({
+export const NumberField = ({
   label,
   value,
   onChange,
@@ -124,15 +124,17 @@ const NumberField = ({
   </Field>
 );
 
-/** Panel for the shader's options and its key SHADER_TUNING values. */
+/** Panel for the shader's options and its key SHADER_TUNING values; `children` go last. */
 export const Tuning = ({
   settings,
   onChange,
   onTune,
+  children,
 }: {
   settings: Settings;
   onChange: (changes: Partial<Omit<Settings, "tuning">>) => void;
   onTune: (changes: Partial<ShaderTuning>) => void;
+  children?: ReactNode;
 }) => (
   <div className={styles.panel}>
     <section className={styles.section}>
@@ -200,5 +202,6 @@ export const Tuning = ({
         ))}
       </section>
     ))}
+    {children}
   </div>
 );
