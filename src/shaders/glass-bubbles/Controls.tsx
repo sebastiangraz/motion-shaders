@@ -35,13 +35,21 @@ const SECTIONS: { title: string; fields: NumberFields }[] = [
       { key: "seed", label: "Seed", min: 1, max: 999, step: 1 },
       { key: "drift", label: "Drift", min: 0, max: 0.5, step: 0.01 },
       { key: "gap", label: "Gap", min: 0, max: 0.05, step: 0.001 },
+      { key: "noise", label: "Noise", min: 0, max: 1, step: 0.05 },
+      { key: "noiseScale", label: "Noise scale", min: 0.02, max: 2, step: 0.01 },
     ],
   },
   {
-    title: "Light",
+    title: "Lens",
     fields: [
       { key: "refraction", label: "Refraction", min: 0, max: 1, step: 0.01 },
       { key: "rim", label: "Rim", min: 0.005, max: 0.3, step: 0.005 },
+      { key: "smoothing", label: "Smoothing", min: 0, max: 1, step: 0.05 },
+    ],
+  },
+  {
+    title: "Edge",
+    fields: [
       { key: "outline", label: "Outline", min: 0, max: 1, step: 0.05 },
       { key: "line", label: "Line width", min: 0, max: 0.02, step: 0.0005 },
       { key: "glow", label: "Glow", min: 0, max: 1, step: 0.05 },

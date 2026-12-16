@@ -32,11 +32,17 @@ export interface GlassBubblesSettings extends ShaderSettings {
   seed: number;
   /** How far each bubble wanders over a cycle, in its own radii. */
   drift: number;
+  /** How much smooth noise bends the outlines, 0–1, and the size of its features. */
+  noise: number;
+  noiseScale: number;
   // The rest are lengths in world units (a unit being the big bubbles' spacing) or strengths.
   /** How far the rims bend the view: the backdrop's depth below the drops. */
   refraction: number;
   /** The curved rim's width: bubbles smaller than it are domes. */
   rim: number;
+  /** The rim's profile, 0–1: a circular arc at 0; at 1 its curvature eases in and out, like a
+   * squircle's corner, so neither where it starts nor where it ends shows. */
+  smoothing: number;
   /** The water between pressed bubbles. */
   gap: number;
   /** The dark outline's width and strength (0–1). */
@@ -69,8 +75,11 @@ export const glassBubbles: ShaderDefinition<GlassBubblesSettings> = {
     fill: 0.06,
     seed: 1,
     drift: 0.08,
+    noise: 0.5,
+    noiseScale: 0.4,
     refraction: 0.8,
     rim: 0.06,
+    smoothing: 1,
     gap: 0.005,
     line: 0.004,
     outline: 0.85,

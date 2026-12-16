@@ -6,13 +6,18 @@
 // - ./pack.ts lays the drops out; the shader finds which one a pixel is in (the one of least
 //   power, so drops that overlap meet on a flat wall, as pressed drops do) and how far it is
 //   from that drop's outline.
+// - Smooth noise bends the space the drops are found in, so their outlines aren't perfect
+//   circles: big drops wobble, small ones (smaller than the noise) stay nearly round.
 // - A drop is a lens. A big one is a flat pancake with a curved rim `rim` wide: its middle shows
 //   the backdrop as it is, and its rim bends the view inwards, so a top edge shows what lies
 //   below it and a bottom edge what lies above. A small one is all rim, a dome, and shows the
-//   backdrop upside down.
+//   backdrop upside down. With `smoothing` the rim's curvature eases in and out (a squircle's
+//   corner rather than a circle's), so neither where it starts nor where it ends shows as a line.
 // - Where the oil meets the water the light is bent away: a thin dark line on the outline.
 //   Just outside it, the water's meniscus gathers light: a bright fringe, which fills the narrow
 //   gaps between pressed drops.
+// - Every blend is Gaussian: the pixel filter (taps spread as a Gaussian wherever an outline or a
+//   rim is near), the edges' coverage and the rounding where walls meet.
 // Each drop orbits its place a whole number of times per cycle, so every frame is a function of
 // the phase alone and the cycle's last frame leads straight back into its first.
 import {
@@ -64,6 +69,13 @@ const PARAM_FIELDS = {
   binsPerSide: "f32",
   refraction: "f32",
   rim: "f32",
+  /** 0: the rim is a circular arc; 1: its curvature eases in and out. */
+  smoothing: "f32",
+  /** The noise's cells across the period (a whole number, so it wraps with the world), and how
+   * far it moves the drops' outlines at most, in world units. */
+  noiseCells: "f32",
+  noiseAmp: "f32",
+  seed: "f32",
   gap: "f32",
   line: "f32",
   outline: "f32",
@@ -75,6 +87,23 @@ const Params = defineStruct("Params", PARAM_FIELDS);
 
 // The fringe fades over this many glowWidths; bins reach this far past each bubble's outline.
 const GLOW_REACH = 5;
+
+// The noise moves outlines by up to this many of its cells' widths at a noise of 1: as much as it
+// can without folding space over, which would tear the outlines.
+const NOISE_AMP = 0.15;
+
+// The pixel filter's taps, for a Gaussian of deviation 1: rings at the radii that split its
+// weight equally (Box–Muller over a stratified grid), each ring turned against the last so no
+// taps line up. Every tap weighs the same.
+const RINGS = 4;
+const SPOKES = 6;
+const TAPS = Array.from({ length: RINGS * SPOKES }, (_, k) => {
+  const ring = Math.floor(k / SPOKES);
+  const spoke = k % SPOKES;
+  const r = Math.sqrt(-2 * Math.log(1 - (ring + 0.5) / RINGS));
+  const a = (2 * Math.PI * (spoke + (ring + 0.5) / RINGS)) / SPOKES;
+  return `vec2f(${(r * Math.cos(a)).toFixed(6)}, ${(r * Math.sin(a)).toFixed(6)})`;
+});
 
 const FRAGMENT = /* wgsl */ `
 ${Params.wgsl}
@@ -90,6 +119,15 @@ const NONE = 0xffffffffu;
 // The sine of the angle at which the oil's surface meets the water (about 56°): the steepest its
 // rim gets.
 const CONTACT_SIN = 0.83;
+// The pixel filter, a Gaussian of about half a pixel's deviation: TAPS spread over a Gaussian of
+// FILTER_SPREAD pixels, each blurring its own edges by EDGE_BLUR pixels more.
+const TAPS = array<vec2f, ${TAPS.length}>(
+  ${TAPS.join(",\n  ")}
+);
+const FILTER_SPREAD = 0.4;
+const EDGE_BLUR = 0.3;
+// Where walls meet, corners are rounded by a Gaussian of this many times the rounding's reach.
+const ROUNDING = 0.5;
 
 fn linearToSrgb(c: vec3f) -> vec3f {
   let lo = c * 12.92;
@@ -151,16 +189,109 @@ struct Inside {
   g: vec2f,
 }
 
-// Polynomial smooth minimum of two distances (Inigo Quilez), rounding where they meet over k;
-// its gradient is exact.
-fn smin(a: Inside, b: Inside, k: f32) -> Inside {
-  let h = clamp(0.5 + 0.5 * (b.d - a.d) / k, 0.0, 1.0);
-  return Inside(mix(b.d, a.d, h) - k * h * (1.0 - h), mix(b.g, a.g, h));
+// erf, after Abramowitz and Stegun 7.1.26 (within 1.5e-7).
+fn erf(x: f32) -> f32 {
+  let t = 1.0 / (1.0 + 0.3275911 * abs(x));
+  let poly = ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t
+    + 0.254829592) * t;
+  return sign(x) * (1.0 - poly * exp(-x * x));
 }
 
-fn sminValue(a: f32, b: f32, k: f32) -> f32 {
-  let h = clamp(0.5 + 0.5 * (b - a) / k, 0.0, 1.0);
-  return mix(b, a, h) - k * h * (1.0 - h);
+// The standard normal distribution's density and cumulative distribution.
+fn normalPdf(x: f32) -> f32 {
+  return 0.3989422804 * exp(-0.5 * x * x);
+}
+
+fn normalCdf(x: f32) -> f32 {
+  return 0.5 + 0.5 * erf(x * 0.7071067812);
+}
+
+// Smooth minimum of two distances: min() blurred by a Gaussian of deviation s across their
+// difference, so it rounds where they meet with no edge to the rounding. Its gradient is exact.
+fn smin(a: Inside, b: Inside, s: f32) -> Inside {
+  let sigma = max(s, 1e-7);
+  let x = b.d - a.d;
+  // How much of b there is in the blend.
+  let h = normalCdf(-x / sigma);
+  return Inside(a.d + x * h - sigma * normalPdf(x / sigma), mix(a.g, b.g, h));
+}
+
+// A gradient at a corner of the noise's lattice, which repeats every \`cells\` cells.
+fn latticeGradient(c: vec2i, cells: i32, seed: u32) -> vec2f {
+  let w = vec2u(((c % cells) + cells) % cells);
+  var h = w.x * 0x8da6b343u + w.y * 0xd8163841u + seed * 0xcb1ab31fu;
+  h ^= h >> 16u;
+  h *= 0x7feb352du;
+  h ^= h >> 15u;
+  h *= 0x846ca68bu;
+  h ^= h >> 16u;
+  let angle = f32(h) * (TAU / 4294967296.0);
+  return vec2f(cos(angle), sin(angle));
+}
+
+// Gradient noise (quintic) and its derivatives: (value, d/dx, d/dy); it ranges over about ±0.7.
+fn noised(p: vec2f, cells: i32, seed: u32) -> vec3f {
+  let cell = floor(p);
+  let i = vec2i(cell);
+  let f = p - cell;
+  let s = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+  let ds = 30.0 * f * f * (f * (f - 2.0) + 1.0);
+  let ga = latticeGradient(i, cells, seed);
+  let gb = latticeGradient(i + vec2i(1, 0), cells, seed);
+  let gc = latticeGradient(i + vec2i(0, 1), cells, seed);
+  let gd = latticeGradient(i + vec2i(1, 1), cells, seed);
+  let va = dot(ga, f);
+  let vb = dot(gb, f - vec2f(1.0, 0.0));
+  let vc = dot(gc, f - vec2f(0.0, 1.0));
+  let vd = dot(gd, f - vec2f(1.0, 1.0));
+  let k = va - vb - vc + vd;
+  let value = va + s.x * (vb - va) + s.y * (vc - va) + s.x * s.y * k;
+  let grad = ga + s.x * (gb - ga) + s.y * (gc - ga) + s.x * s.y * (ga - gb - gc + gd)
+    + ds * (s.yx * k + vec2f(vb - va, vc - va));
+  return vec3f(value, grad);
+}
+
+// Where the drops are looked for from world point p: p moved by two octaves of noise, which
+// bends their outlines. Also how that stretches lengths: its Jacobian, by columns.
+struct Warp {
+  q: vec2f,
+  dx: vec2f,
+  dy: vec2f,
+}
+
+fn warp(p: vec2f) -> Warp {
+  if (u.noiseAmp <= 0.0) {
+    return Warp(p, vec2f(1.0, 0.0), vec2f(0.0, 1.0));
+  }
+  var moved = vec2f(0.0);
+  var dx = vec2f(1.0, 0.0);
+  var dy = vec2f(0.0, 1.0);
+  var cells = i32(u.noiseCells);
+  var frequency = u.noiseCells / u.period;
+  var amp = u.noiseAmp;
+  let seed = u32(u.seed) * 4u;
+  for (var octave = 0u; octave < 2u; octave++) {
+    let x = noised(p * frequency, cells, seed + 2u * octave);
+    let y = noised(p * frequency, cells, seed + 2u * octave + 1u);
+    moved += amp * vec2f(x.x, y.x);
+    dx += amp * frequency * vec2f(x.y, y.y);
+    dy += amp * frequency * vec2f(x.z, y.z);
+    cells *= 2;
+    frequency *= 2.0;
+    amp *= 0.5;
+  }
+  return Warp(p + moved, dx, dy);
+}
+
+// A distance and gradient found in the warped space, as lengths in the world.
+fn unwarp(x: Inside, w: Warp) -> Inside {
+  let g = vec2f(dot(w.dx, x.g), dot(w.dy, x.g));
+  let after = length(g);
+  if (after < 1e-6) {
+    return x;
+  }
+  let ratio = length(x.g) / after;
+  return Inside(x.d * ratio, g * ratio);
 }
 
 // Interleaved gradient noise (Jimenez): spreads the last bit of 8-bit output so the gradients
@@ -169,55 +300,68 @@ fn dither(px: vec2f) -> f32 {
   return fract(52.9829189 * fract(dot(px, vec2f(0.06711056, 0.00583715)))) - 0.5;
 }
 
-@fragment
-fn fs(@builtin(position) position: vec4f) -> @location(0) vec4f {
+// The colour at a point of the frame (in pixels), and whether an outline or a rim is near
+// enough that the pixel filter needs all its taps there.
+struct Shaded {
+  color: vec3f,
+  near: bool,
+}
+
+fn shade(pos: vec2f) -> Shaded {
   let side = min(u.resolution.x, u.resolution.y);
   // Pixels per world unit, and a pixel in world units.
   let unit = side / max(u.scale, 0.1);
   let px = 1.0 / unit;
-  let world = u.view + (position.xy - 0.5 * u.resolution) * px;
+  let world = u.view + (pos - 0.5 * u.resolution) * px;
   let p = world - u.period * floor(world / u.period);
+  let w = warp(p);
+  let q = w.q - u.period * floor(w.q / u.period);
   let bins = u32(u.binsPerSide);
-  let bin = min(vec2u(p / u.binSize), vec2u(bins - 1u));
+  let bin = min(vec2u(q / u.binSize), vec2u(bins - 1u));
   let range = ranges[bin.y * bins + bin.x];
 
-  // The bubble the pixel is in: the one of least power, |p − c|² − r². Overlapping bubbles meet on
-  // their radical axis, a straight wall, and a small bubble pressed against a big one is
-  // flattened while the big one is barely dented. Also the distance to the nearest outline.
+  // The bubble the point is in: the one of least power, |q − c|² − r². Overlapping bubbles meet
+  // on their radical axis, a straight wall, and a small bubble pressed against a big one is
+  // flattened while the big one is barely dented. Also the nearest outline, seen from outside.
   var owner = NONE;
   var power = 1e9;
   var mine = Seen(vec2f(1e3), 0.0);
-  var nearest = 1e9;
+  var nearest = Inside(-1e9, vec2f(0.0));
   for (var k = 0u; k < range.y; k++) {
     let i = indices[range.x + k];
-    let b = bubbleAt(i, p);
+    let b = bubbleAt(i, q);
     let pw = dot(b.delta, b.delta) - b.radius * b.radius;
     if (pw < power) {
       power = pw;
       owner = i;
       mine = b;
     }
-    nearest = min(nearest, length(b.delta) - b.radius);
+    let toCentre = length(b.delta);
+    if (b.radius - toCentre > nearest.d) {
+      nearest = Inside(b.radius - toCentre, b.delta / max(toCentre, 1e-6));
+    }
   }
 
-  let here = backdrop(position.xy);
+  let here = backdrop(pos);
   var drop = here;
-  // How far in from its bubble's outline the pixel is (negative outside); \`shape\` is the same
+  // How far in from its bubble's outline the point is (negative outside); \`shape\` is the same
   // with rounder corners, for the lens.
-  var outline = -nearest;
+  var outline = nearest;
+  var shape = nearest;
+  var rim = max(u.rim, px);
   if (owner != NONE) {
     let radius = mine.radius;
     let toCentre = length(mine.delta);
     // The rim's width: all of a small bubble, which makes it a dome.
-    let rim = max(min(u.rim, radius), px);
-    var shape = Inside(radius - toCentre, mine.delta / max(toCentre, 1e-6));
-    outline = shape.d;
+    rim = max(min(u.rim, radius), px);
+    shape = Inside(radius - toCentre, mine.delta / max(toCentre, 1e-6));
+    var edge = shape;
     for (var k = 0u; k < range.y; k++) {
       let i = indices[range.x + k];
       if (i == owner) {
         continue;
       }
-      let b = bubbleAt(i, p);
+      let b = bubbleAt(i, q);
       let between = mine.delta - b.delta;
       let apart = length(between);
       if (apart < 1e-6) {
@@ -226,7 +370,10 @@ fn fs(@builtin(position) position: vec4f) -> @location(0) vec4f {
       // The wall shared with bubble i, less this bubble's share of the water between them: the
       // smaller bubble gives way, so a big one keeps its round outline beside a small one.
       let share = u.gap * b.radius / (radius + b.radius);
-      let wall = (dot(b.delta, b.delta) - b.radius * b.radius - power) / (2.0 * apart) - share;
+      let wall = Inside(
+        (dot(b.delta, b.delta) - b.radius * b.radius - power) / (2.0 * apart) - share,
+        between / apart,
+      );
       // How deep the wall cuts into this bubble's circle. One that misses it is no wall at all,
       // and a shallow cut gets corners only as round as it is deep, so it doesn't pull in the
       // outline beside it.
@@ -235,36 +382,61 @@ fn fs(@builtin(position) position: vec4f) -> @location(0) vec4f {
       if (depth <= 0.0) {
         continue;
       }
-      outline = sminValue(outline, wall, min(0.3 * rim, depth));
-      shape = smin(shape, Inside(wall, between / apart), min(rim, 2.0 * depth));
+      edge = smin(edge, wall, ROUNDING * min(0.3 * rim, depth));
+      shape = smin(shape, wall, ROUNDING * min(rim, 2.0 * depth));
     }
     // Outside every bubble, the nearest outline may be another's.
-    if (power >= 0.0) {
-      outline = -nearest;
+    if (power < 0.0) {
+      outline = edge;
     }
+  }
+  outline = unwarp(outline, w);
+  shape = unwarp(shape, w);
 
-    if (outline > -px) {
-      // The lens: flat inside the rim, then curving down to the outline, where it is steepest.
-      // Its slope bends the view inwards; where walls meet (and so the gradient fades) it flattens.
-      let s = (1.0 - clamp(shape.d / rim, 0.0, 1.0)) * CONTACT_SIN;
-      let slope = s / sqrt(1.0 - s * s);
-      drop = backdrop(position.xy + u.refraction * slope * shape.g * unit);
+  let lineWidth = max(u.line, px);
+  if (owner != NONE && outline.d > -4.0 * px) {
+    // The lens: flat inside the rim, then curving down to the outline. The sine of its slope
+    // runs from 0 to the contact angle's across the rim: evenly for a circular arc, or eased in
+    // and out (smootherstep) for a squircle's corner, which has no visible start or end. The
+    // slope bends the view inwards; where walls meet (and so the gradient fades) it flattens.
+    let t = 1.0 - clamp(shape.d / rim, 0.0, 1.0);
+    let eased = t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+    let s = mix(t, eased, u.smoothing) * CONTACT_SIN;
+    let slope = s / sqrt(1.0 - s * s);
+    drop = backdrop(pos + u.refraction * slope * shape.g * unit);
 
-      // The dark line on the outline, deeper and more saturated than what it darkens: full
-      // strength for most of its width, then fading.
-      let lineWidth = max(u.line, px);
-      let along = max(outline, 0.0) / lineWidth;
-      let edge = exp(-along * along);
-      drop = mix(drop, drop * drop * 0.12, clamp(u.outline * edge, 0.0, 1.0));
-    }
+    // The dark line on the outline, deeper and more saturated than what it darkens: a
+    // half-Gaussian, at full strength on the outline and fading inwards.
+    let along = max(outline.d, 0.0) / lineWidth;
+    let dark = exp(-along * along);
+    drop = mix(drop, drop * drop * 0.12, clamp(u.outline * dark, 0.0, 1.0));
   }
 
   // The meniscus' bright fringe just outside every outline, and the gaps between pressed drops.
-  let away = max(-outline, 0.0);
+  let away = max(-outline.d, 0.0);
   let fringe = u.glow * exp(-away / max(u.glowWidth, px));
   let water = here * (1.0 + 1.5 * fringe) + 0.02 * fringe;
-  let color = mix(water, drop, clamp(outline / px + 0.5, 0.0, 1.0));
+  let color = mix(water, drop, normalCdf(outline.d / (EDGE_BLUR * px)));
 
+  let near = outline.d > -4.0 * px
+    && (shape.d < rim + 3.0 * px || outline.d < 3.0 * lineWidth + 3.0 * px);
+  return Shaded(color, near);
+}
+
+@fragment
+fn fs(@builtin(position) position: vec4f) -> @location(0) vec4f {
+  // Away from outlines and rims everything is smooth and one sample is the filtered colour;
+  // near them, the filter's every tap.
+  let centre = shade(position.xy);
+  var color = centre.color;
+  if (centre.near) {
+    var taps = TAPS;
+    color = vec3f(0.0);
+    for (var k = 0u; k < ${TAPS.length}u; k++) {
+      color += shade(position.xy + FILTER_SPREAD * taps[k]).color;
+    }
+    color /= ${TAPS.length}.0;
+  }
   let rgb = linearToSrgb(clamp(color, vec3f(0.0), vec3f(1.0))) + dither(position.xy) / 255.0;
   return vec4f(rgb, 1.0);
 }
@@ -335,8 +507,23 @@ export class GlassBubbles implements ShaderRenderer<GlassBubblesSettings> {
 
   update(settings: GlassBubblesSettings) {
     this.#settings = settings;
-    const { scale, size, fill, seed, drift, refraction, rim, gap, line, outline, glow, glowWidth } =
-      settings;
+    const {
+      scale,
+      size,
+      fill,
+      seed,
+      drift,
+      noise,
+      noiseScale,
+      refraction,
+      rim,
+      smoothing,
+      gap,
+      line,
+      outline,
+      glow,
+      glowWidth,
+    } = settings;
 
     // Lay the bubbles out again only when their layout changes, and bin them again only when
     // what a bin must reach does.
@@ -358,7 +545,22 @@ export class GlassBubbles implements ShaderRenderer<GlassBubblesSettings> {
       this.#binned = binned;
     }
 
-    this.#uniforms.set({ scale, refraction, rim, gap, line, outline, glow, glowWidth });
+    // A whole number of noise cells across the world, so it wraps with it.
+    const noiseCells = Math.max(1, Math.round(PERIOD / Math.max(noiseScale, 1e-3)));
+    this.#uniforms.set({
+      scale,
+      refraction,
+      rim,
+      smoothing: Math.min(Math.max(smoothing, 0), 1),
+      noiseCells,
+      noiseAmp: Math.max(noise, 0) * NOISE_AMP * (PERIOD / noiseCells),
+      seed: Math.abs(Math.round(seed)) % 65536,
+      gap,
+      line,
+      outline,
+      glow,
+      glowWidth,
+    });
     this.#probes.set(
       Object.fromEntries(
         STOP_KEYS.map((key, i) => [key, settings.stops[i]?.color ?? "transparent"]),
