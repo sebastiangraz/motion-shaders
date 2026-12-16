@@ -47,6 +47,8 @@ const SECTIONS: { title: string; fields: NumberFields }[] = [
       { key: "bleed", label: "Bleed", min: 0, max: 0.5, step: 0.01 },
       { key: "bleedScale", label: "Bleed scale", min: 0.05, max: 2, step: 0.01 },
       { key: "streaks", label: "Streaks", min: 0, max: 1, step: 0.05 },
+      { key: "feather", label: "Feathering", min: 0, max: 1, step: 0.05 },
+      { key: "featherSize", label: "Feather size", min: 0.5, max: 16, step: 0.1 },
       { key: "separation", label: "Separation", min: -1, max: 1, step: 0.01 },
     ],
   },

@@ -19,6 +19,9 @@
 //   a dark tide line, each colour darkening to its own deep shade (orange to brown, blue to navy).
 // - With separation, the pigments absorbing red, green and blue travel at slightly different
 //   rates, so the bands and the tide line split into colours.
+// - Paint wicks along the paper's fibres (feathering), so the bands' boundaries fray into hairs
+//   that run with the flow and a tangle of short fibres at every angle; the water's front, and its
+//   tide line, keep their own outline.
 // - The paper has a tooth, lit from the top left, and pigment settles in its hollows.
 // Each cycle a new drop lands where the last did, while the last bloom fades and, where the new
 // one spreads, is washed out. A bloom's every frame is a function of its age alone, and the
@@ -70,6 +73,11 @@ const PARAM_FIELDS = {
   bleed: "f32",
   bleedScale: "f32",
   streaks: "f32",
+  /** Feathering's strength, the width of a fibre, and (sphere) how many fibres' widths go round
+   * the circle the bloom reaches, a whole number so they meet up. */
+  feather: "f32",
+  featherSize: "f32",
+  featherCells: "f32",
   edge: "f32",
   edgeWidth: "f32",
   texture: "f32",
@@ -112,6 +120,30 @@ const STREAK_ACROSS = 24.0;
 const STREAK_OUTLINE = 0.012;
 const STREAK_BANDS = 0.05;
 const STREAK_DENSITY = 0.35;
+// Feathering, paint wicking along the paper's fibres so the bands' boundaries fray:
+// - hairs that run with the flow, this many fibres' widths long, wavering sideways by up to
+//   FEATHER_WAVER fibres over features FEATHER_WAVER_SCALE fibres across, and faded out where a
+//   hair round a drop's centre would be narrower than FEATHER_MIN_PX pixels;
+// - a tangle of fibres at every angle, ridges of noise with features FEATHER_TANGLE_SCALE fibres
+//   across, stretched FEATHER_FIBRE times along their length and thinned to lines by the power
+//   FEATHER_TANGLE_SHARP, and bent by up to FEATHER_BEND of the tangle's features by noise
+//   1 / FEATHER_BEND_SCALE of them across, weighed against the hairs; FEATHER_TANGLE_MEAN is a
+//   layer's mean (found numerically), taken off so the tangle frays the bands without moving them;
+// - at a feathering of 1, how far it carries the bands, in fibres' widths, and how much more or
+//   less pigment the fibres hold.
+const FEATHER_HAIR = 6.0;
+const FEATHER_WAVER = 1.5;
+const FEATHER_WAVER_SCALE = 10.0;
+const FEATHER_MIN_PX = 1.5;
+const FEATHER_TANGLE_SCALE = 3.0;
+const FEATHER_FIBRE = 3.0;
+const FEATHER_BEND = 1.2;
+const FEATHER_BEND_SCALE = 0.35;
+const FEATHER_TANGLE_SHARP = 6.0;
+const FEATHER_TANGLE_MEAN = 0.316;
+const FEATHER_TANGLE = 0.5;
+const FEATHER_REACH = 10.0;
+const FEATHER_DENSITY = 0.1;
 // The tide line: at an edge of 1, how many times the pigment's absorbance it adds at the front,
 // falling away inwards over the edge's width, and a broader rise in the last band, over
 // EDGE_BAND_WIDTH times that; the grey absorbance the piled-up pigment adds, so that even pale
@@ -170,6 +202,22 @@ fn noised(p: vec2f, seed: u32) -> vec3f {
   );
 }
 
+// Gradient noise (quintic) whose lattice repeats every \`period\` cells along x (none at 0), so it
+// can go round a circle.
+fn noiseAround(p: vec2f, period: i32, seed: u32) -> f32 {
+  let c = vec2i(floor(p));
+  let f = p - floor(p);
+  let s = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+  let n = max(period, 1);
+  let x0 = select(c.x, ((c.x % n) + n) % n, period > 0);
+  let x1 = select(c.x + 1, ((c.x + 1) % n + n) % n, period > 0);
+  let va = dot(lattice(vec2i(x0, c.y), seed), f);
+  let vb = dot(lattice(vec2i(x1, c.y), seed), f - vec2f(1.0, 0.0));
+  let vc = dot(lattice(vec2i(x0, c.y + 1), seed), f - vec2f(0.0, 1.0));
+  let vd = dot(lattice(vec2i(x1, c.y + 1), seed), f - vec2f(1.0, 1.0));
+  return mix(mix(va, vb, s.x), mix(vc, vd, s.x), s.y);
+}
+
 // Octaves of noise, the first at p's own frequency, each half as strong as the last; about ±1.
 fn fbm(p: vec2f, octaves: u32, seed: u32) -> f32 {
   var sum = 0.0;
@@ -181,6 +229,47 @@ fn fbm(p: vec2f, octaves: u32, seed: u32) -> f32 {
     amp *= 0.5;
   }
   return sum * NOISE_NORM / (2.0 - 2.0 * amp);
+}
+
+// How much further than its band the paint has wicked along the paper's fibres here, about ±1
+// (further where positive). \`way\` (round a drop), \`across\` (across a front) and \`straight\` say
+// where the point lies in the flow; \`side\` is the frame's shorter side in pixels.
+fn feathering(p: vec2f, way: vec2f, across: f32, straight: f32, linear: bool, side: f32,
+    seed: u32) -> f32 {
+  let fibre = u.featherSize;
+  // Hairs: noise stretched along the flow, wavering sideways. Round a drop they are counted in
+  // whole fibres' widths, so the last meets the first, and they narrow towards its centre, where
+  // they fade before they get finer than a pixel or so.
+  let cells = u.featherCells;
+  let waver = FEATHER_WAVER * fbm(p / (FEATHER_WAVER_SCALE * fibre), 2u, seed);
+  let x = select(atan2(way.y, way.x) / TAU * cells, across / fibre, linear) + waver;
+  let y = straight / (FEATHER_HAIR * fibre);
+  let period = select(i32(cells), 0, linear);
+  let hairPx = TAU * straight / max(cells, 1.0) * side;
+  let hairs = (noiseAround(vec2f(x, y), period, seed + 2u)
+    + 0.5 * noiseAround(vec2f(2.0 * x, 2.0 * y + 17.0), 2 * period, seed + 3u))
+    * NOISE_NORM / 1.5
+    * select(smoothstep(FEATHER_MIN_PX, 2.0 * FEATHER_MIN_PX, hairPx), 1.0, linear);
+  // The tangle: paint runs along fibres lying every which way. Each layer is thin ridges of noise
+  // stretched along one direction, so they come out as short fibres; three layers cross at about
+  // 60°, and smooth noise bends them all, so none is quite straight.
+  let q0 = p / (FEATHER_TANGLE_SCALE * fibre);
+  let bendAt = FEATHER_BEND_SCALE * q0;
+  let q = q0 + FEATHER_BEND * NOISE_NORM
+    * vec2f(noised(bendAt, seed + 7u).x, noised(bendAt + vec2f(31.0, 17.0), seed + 8u).x);
+  let tangle = fibresAlong(q, 0.4, seed + 4u) + fibresAlong(q, 1.45, seed + 5u)
+    + fibresAlong(q, 2.5, seed + 6u) - 3.0 * FEATHER_TANGLE_MEAN;
+  return hairs + FEATHER_TANGLE * tangle;
+}
+
+// One layer of the tangle: ridges of noise stretched FEATHER_FIBRE times along \`angle\`, thinned
+// to lines; 1 on a fibre, falling to 0 off it.
+fn fibresAlong(q: vec2f, angle: f32, seed: u32) -> f32 {
+  let c = cos(angle);
+  let s = sin(angle);
+  let r = vec2f(c * q.x + s * q.y, c * q.y - s * q.x);
+  let ridge = max(1.0 - abs(NOISE_NORM * noised(vec2f(r.x / FEATHER_FIBRE, r.y), seed).x), 0.0);
+  return pow(ridge, FEATHER_TANGLE_SHARP);
 }
 
 // The pigments' absorbance where each of red, green and blue is \`t\` of the way from the centre to
@@ -209,8 +298,9 @@ struct Bloom {
 }
 
 // A bloom \`age\` cycles after its drop landed, at a point the water must go \`dist\` to reach,
-// where the bands stray by \`bands\`; \`px\` is a pixel's width in \`dist\`.
-fn bloom(age: f32, dist: f32, bands: f32, px: f32) -> Bloom {
+// where the bands stray by \`bands\` and the paint has wicked \`wicked\` further along the fibres;
+// \`px\` is a pixel's width in \`dist\`.
+fn bloom(age: f32, dist: f32, bands: f32, wicked: f32, px: f32) -> Bloom {
   // How far the water has got, and how far in from its front the point is.
   let reach = u.reach * pow(max(age, 1e-6), u.spread);
   let soaked = reach - dist;
@@ -221,7 +311,10 @@ fn bloom(age: f32, dist: f32, bands: f32, px: f32) -> Bloom {
   let fronts = reach * u.lag;
   let lags = 2.0 * (reach - fronts);
   let cover = wet * clamp(soaked / max(lags, vec3f(1e-6)), vec3f(0.0), vec3f(1.0));
-  let pig = pigment(dist / max(fronts, vec3f(1e-6)) + bands);
+  // Feathering frays the bands, the paint inside them carried out along the fibres, but not the
+  // water's own front.
+  let banded = dist - wicked;
+  let pig = pigment(banded / max(fronts, vec3f(1e-6)) + bands);
   // The tide line, where the water stops: no wider than a small bloom can hold, no narrower than
   // a pixel or so, and built up as the front slows, so a drop that has just landed has hardly any.
   // Every pigment piles up there, lagging or not.
@@ -229,7 +322,7 @@ fn bloom(age: f32, dist: f32, bands: f32, px: f32) -> Bloom {
   let depth = max(soaked, 0.0);
   let ring = u.edge * smoothstep(0.0, EDGE_SETTLE, age) * (EDGE_LINE * exp(-depth / width)
     + EDGE_BAND * exp(-depth / (EDGE_BAND_WIDTH * width)));
-  let piled = pigment(vec3f(dist / max(reach, 1e-6) + bands));
+  let piled = pigment(vec3f(banded / max(reach, 1e-6) + bands));
   return Bloom(
     cover * pig,
     wet * ring * (piled + EDGE_NEUTRAL),
@@ -303,14 +396,17 @@ fn fs(@builtin(position) position: vec4f) -> @location(0) vec4f {
   let px = max(fwidth(dist), 1e-6);
 
   let bands = u.bleed * fbm(p / u.bleedScale, 3u, seed + 12u) + u.streaks * STREAK_BANDS * streak;
+  let fibres = u.feather * feathering(p, way, across, straight, linear, side, seed + 10u);
+  let wicked = FEATHER_REACH * u.featherSize * fibres;
   let paper = paperAt(p, seed + 5u);
   let settled = max(1.0 - u.granulation * GRANULATION * paper.height, 0.0)
-    * max(1.0 + u.streaks * STREAK_DENSITY * streak, 0.0);
+    * max(1.0 + u.streaks * STREAK_DENSITY * streak, 0.0)
+    * max(1.0 + FEATHER_DENSITY * fibres, 0.0);
 
   // The newest bloom, and the last, which fades as the newest spreads, its bands first and its
   // tide line after, and is washed out where the newest has spread.
-  let newest = bloom(u.time, dist, bands, px);
-  let last = bloom(u.time + 1.0, dist, bands, px);
+  let newest = bloom(u.time, dist, bands, wicked, px);
+  let last = bloom(u.time + 1.0, dist, bands, wicked, px);
   let fading = vec2f(BANDS_FADE, 1.0) * max(u.fade, 1e-4);
   let f = clamp(u.time / fading, vec2f(0.0), vec2f(1.0));
   let left = 1.0 - f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
@@ -374,6 +470,13 @@ export class Chromatography implements ShaderRenderer<ChromatographySettings> {
     // absorbing red (a blue); the one absorbing green runs between them.
     const lag = Math.min(Math.abs(settings.separation), 1) * SEPARATION;
     const order = settings.separation >= 0 ? [1, 0.5, 0] : [0, 0.5, 1];
+    // A fibre's width, given (like the tooth's size) for a frame 1080 pixels on its shorter side;
+    // round a drop, a whole number of them go round the circle it reaches.
+    const fibre = Math.max(settings.featherSize, 0.1) / 1080;
+    const featherCells =
+      settings.shape === "linear"
+        ? 0
+        : Math.max(1, Math.round((2 * Math.PI * Math.max(settings.size, 1)) / 100 / fibre));
     this.#uniforms.set({
       lag: order.map((k) => 1 - lag * k),
       spread: Math.max(settings.spread, 0.05),
@@ -385,6 +488,9 @@ export class Chromatography implements ShaderRenderer<ChromatographySettings> {
       bleed: Math.max(settings.bleed, 0),
       bleedScale: Math.max(settings.bleedScale, 0.01),
       streaks: Math.max(settings.streaks, 0),
+      feather: Math.max(settings.feather, 0),
+      featherSize: fibre,
+      featherCells,
       edge: Math.max(settings.edge, 0),
       edgeWidth: Math.max(settings.edgeWidth, 0) / 100,
       texture: Math.max(settings.texture, 0),
