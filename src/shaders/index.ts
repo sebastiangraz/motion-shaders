@@ -1,10 +1,11 @@
 // Every shader style the page offers, in the order of the panel's list; the first is shown on
 // load. To add one, give it a folder here with a ShaderDefinition (see ./types.ts) and list it.
+import { chromatography } from "./chromatography/index.ts";
 import { glassBubbles } from "./glass-bubbles/index.ts";
 import { meshGradient } from "./mesh-gradient/index.ts";
 import type { ShaderDefinition } from "./types.ts";
 
-const SHADERS: readonly ShaderDefinition[] = [meshGradient, glassBubbles];
+const SHADERS: readonly ShaderDefinition[] = [meshGradient, glassBubbles, chromatography];
 
 // In dev the list is live. This module accepts hot updates to itself, which an edit to any
 // shader's files leads to, so the page swaps the new code in without reloading: src/Shader.tsx

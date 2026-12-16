@@ -4,6 +4,7 @@ Animated WebGPU shaders with a live control panel and video export. The panel's 
 
 - **Mesh Gradient**: an animated two-colour mesh gradient with drifting blobs, domain warp and grain. First extracted from [doticon's `Shader.tsx`](https://github.com/sebastiangraz/doticon/blob/e3b1ded7bb6d289caf109135ec55c616c221e74e/src/components/Shader/Shader.tsx), now on the newer copy from hatchet-marketing.
 - **Glass Bubbles**: clear oil drops floating on water over a gradient backdrop (2–6 stops, linear or radial). The drops have no colour of their own: each is a lens that shows the backdrop, flat in the middle with a curved rim that bends the view (small drops are domes and show it upside down), with a dark line on every outline and a bright meniscus round it. The rim's curvature eases in and out like a squircle's corner (Smoothing), and smooth noise bends the outlines so the drops aren't perfect circles (Noise, Noise scale). Every blend is Gaussian: the pixel filter, the edges and the rounding where drops meet. Big drops are packed on the CPU (`pack.ts`) with smaller generations filling the gaps; the shader finds each pixel's drop through a binned look-up.
+- **Chromatography**: pigment spreading through very wet paper, as in paper chromatography, round from a drop (Sphere) or as a front climbing from one edge (Linear). The pigments (2–6 stops, centre to front) separate into bands, with a dark tide line where pigment piles up at the front. The front advances as capillary flow through paper does, its distance going as time^Spread (Washburn at 0.5), over a fixed field of the paper's unevenness: the outline's lobes and ragged edge and the bands' irregularity come from the paper, not from noise that moves. Separation lets the pigments absorbing red, green and blue lag one another, so the bands and the edge split into colours. The paper has lit relief (tooth) and granulation. To loop, each cycle a new drop lands while the last bloom fades (Fade) and is washed out where the new one spreads (Wash).
 
 https://sebastiangraz.github.io/motion-shaders/ · part of the [Shader Collection](https://sebastiangraz.github.io/shader-collection/)
 
@@ -24,7 +25,7 @@ It draws with WebGPU only (current Chrome), through `src/gpu/`: a shared device,
 
 ## Video export (dev only)
 
-`npm run dev` adds an Export section to the panel, the same for every shader. It renders whole cycles of the current shader offscreen at full float precision, packs each frame to 10-bit RGB on the GPU, and streams the frames through the dev server (`vite/videoExport.ts`) to a local ffmpeg, which writes them to `exports/` in the chosen format, named after the shader (`mesh-gradient-…`, `glass-bubbles-…`):
+`npm run dev` adds an Export section to the panel, the same for every shader. It renders whole cycles of the current shader offscreen at full float precision, packs each frame to 10-bit RGB on the GPU, and streams the frames through the dev server (`vite/videoExport.ts`) to a local ffmpeg, which writes them to `exports/` in the chosen format, named after the shader (`mesh-gradient-…`, `glass-bubbles-…`, `chromatography-…`):
 
 | Format | For | Quality (typical frame) | 1920 × 1080, 60 fps |
 |---|---|---|---|
