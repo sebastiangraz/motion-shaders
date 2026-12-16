@@ -1,6 +1,7 @@
 // Dev only: renders whole cycles of the mesh gradient offscreen and streams them, frame by frame,
-// to the dev server (vite/videoExport.ts), whose ffmpeg writes ProRes 4444 XQ. ffmpeg also decodes
-// what it wrote and measures every frame against the one sent; the result comes back as `check`.
+// to the dev server (vite/videoExport.ts), whose ffmpeg writes them as one of EXPORT_FORMATS.
+// ffmpeg also decodes what it wrote and measures every frame against the one sent; the result
+// comes back as `check`.
 // The settings the frames were rendered from are saved next to the video, to render it again.
 import { getDevice, textureTarget } from "../gpu/index.ts";
 import {
@@ -19,7 +20,18 @@ export interface ExportSettings extends ColorProps {
   tuning?: Partial<ShaderTuning>;
 }
 
+/** The formats the dev server (vite/videoExport.ts) writes, by its ids for them. */
+export type ExportFormat = "prores" | "h264" | "png";
+
+export const EXPORT_FORMATS: { value: ExportFormat; label: string }[] = [
+  { value: "prores", label: "ProRes 4444 XQ (.mov)" },
+  { value: "h264", label: "H.264 (.mp4)" },
+  { value: "png", label: "PNG sequence (16-bit)" },
+];
+
 export interface ExportOptions {
+  /** ProRes 4444 XQ for editing, H.264 for anything that plays video, or lossless PNGs. */
+  format?: ExportFormat;
   width: number;
   height: number;
   fps: number;
@@ -32,12 +44,15 @@ export interface ExportOptions {
 
 /** How closely the decoded video matches the frames sent, as PSNR (dB) on 10-bit RGB. */
 export interface ExportCheck {
-  /** Every frame was measured, the file holds them all, and none is below `threshold`. */
+  /** Every frame was measured, the output holds them all, and none is below `threshold`. */
   passed: boolean;
-  threshold: number;
-  /** null where the decoded frames are identical to those sent. */
+  /** Lowest acceptable PSNR; null when every frame must be identical (lossless formats). */
+  threshold: number | null;
+  /** null when every frame is identical to the one sent. */
   minPsnr: number | null;
+  /** Of the frames that differ; null when none do. */
   meanPsnr: number | null;
+  framesIdentical: number;
   /** Frames below the threshold. */
   framesBelow: number[];
   framesMeasured: number;
@@ -45,8 +60,10 @@ export interface ExportCheck {
 }
 
 export interface ExportResult {
-  /** Where ffmpeg wrote the video, on the dev server's machine. */
+  /** Where ffmpeg wrote the video (a folder, for an image sequence), on the dev server's machine. */
   file: string;
+  /** The format's name. */
+  format: string;
   /** The settings the video was rendered from, and the check's results, next to it. */
   settingsFile: string;
   bytes: number;
@@ -67,7 +84,7 @@ const call = async <T = void>(path: string, init: RequestInit = {}) => {
 
 export const exportVideo = async (
   settings: ExportSettings,
-  { width, height, fps, cycles = 1, onProgress, signal }: ExportOptions,
+  { format = "prores", width, height, fps, cycles = 1, onProgress, signal }: ExportOptions,
 ): Promise<ExportResult> => {
   const started = performance.now();
   // Frame `perCycle` would be frame 0 again, so the cycle is exactly `perCycle` frames long.
@@ -120,6 +137,7 @@ export const exportVideo = async (
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
         name: "mesh-gradient",
+        format,
         width,
         height,
         fps,

@@ -2,7 +2,12 @@ import { Select } from "@grui/core";
 import { useState } from "react";
 import { Field, NumberField, type Settings } from "../tuning.tsx";
 import styles from "../tuning.module.css";
-import { exportVideo, type ExportResult } from "./exportVideo.ts";
+import {
+  EXPORT_FORMATS,
+  exportVideo,
+  type ExportFormat,
+  type ExportResult,
+} from "./exportVideo.ts";
 
 const SIZES = [
   { value: "1280x720", label: "1280 × 720" },
@@ -15,16 +20,21 @@ const summary = (r: ExportResult) => {
   const name = r.file.split(/[\\/]/).pop();
   const size = `${(r.bytes / 1e9).toFixed(2)} GB`;
   const { passed, minPsnr, threshold, framesBelow, framesInFile } = r.check;
-  const check = passed
-    ? `all ${r.frames} frames ≥ ${threshold} dB (worst ${minPsnr ?? "∞"} dB)`
-    : framesInFile !== r.frames
-      ? `check FAILED: the file has ${framesInFile} of ${r.frames} frames`
-      : `check FAILED: ${framesBelow.length} of ${r.frames} frames below ${threshold} dB`;
-  return `${name} · ${size} · ${check} · ${Math.round(r.seconds)} s`;
+  const check = !passed
+    ? framesInFile !== r.frames
+      ? `check FAILED: the output has ${framesInFile} of ${r.frames} frames`
+      : threshold === null
+        ? `check FAILED: ${framesBelow.length} of ${r.frames} frames changed`
+        : `check FAILED: ${framesBelow.length} of ${r.frames} frames below ${threshold} dB`
+    : minPsnr === null
+      ? `all ${r.frames} frames identical`
+      : `all ${r.frames} frames ≥ ${threshold} dB (worst ${minPsnr} dB)`;
+  return `${name} · ${r.format} · ${size} · ${check} · ${Math.round(r.seconds)} s`;
 };
 
 /** Dev only: renders whole cycles of the current settings and has the dev server encode them. */
 export const ExportSection = ({ settings }: { settings: Settings }) => {
+  const [format, setFormat] = useState<ExportFormat>("prores");
   const [size, setSize] = useState("1920x1080");
   const [fps, setFps] = useState(60);
   const [cycles, setCycles] = useState(1);
@@ -47,6 +57,7 @@ export const ExportSection = ({ settings }: { settings: Settings }) => {
           tuning: settings.tuning,
         },
         {
+          format,
           width,
           height,
           fps,
@@ -57,7 +68,7 @@ export const ExportSection = ({ settings }: { settings: Settings }) => {
             setStatus(
               done < total
                 ? `Frame ${done} of ${total} · ${rate.toFixed(1)} fps`
-                : "Finishing the file…",
+                : "Finishing…",
             );
           },
         },
@@ -77,6 +88,17 @@ export const ExportSection = ({ settings }: { settings: Settings }) => {
   return (
     <section className={styles.section}>
       <h2 className={styles.heading}>Export</h2>
+      <Field label="Format" wide>
+        {(id) => (
+          <Select
+            id={id}
+            options={EXPORT_FORMATS}
+            value={format}
+            onValueChange={(value) => setFormat(value as ExportFormat)}
+            disabled={job !== null}
+          />
+        )}
+      </Field>
       <Field label="Size" wide>
         {(id) => (
           <Select
@@ -102,7 +124,7 @@ export const ExportSection = ({ settings }: { settings: Settings }) => {
         className={styles.button}
         onClick={() => (job ? job.abort() : void start())}
       >
-        {job ? "Cancel" : "Export ProRes 4444 XQ"}
+        {job ? "Cancel" : "Export"}
       </button>
       {status && <p className={styles.status}>{status}</p>}
     </section>
