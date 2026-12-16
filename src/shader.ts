@@ -29,7 +29,7 @@ export interface ShaderOptions {
 
 /**
  * Central place to tune the mesh gradient. Edit here — no need to touch GLSL literals.
- * (Values are sent as uniforms once when the WebGL program is created.)
+ * (Values are sent as uniforms when the WebGL program is created; `tune()` changes them live.)
  */
 export const SHADER_TUNING = {
   /** Multiplies time from the `speed` prop (higher = faster motion / drift). */
@@ -122,7 +122,14 @@ export const SHADER_TUNING = {
   colorMixSpace: COLOR_MIX_SPACE.SRGB,
 } as const;
 
-export type ShaderTuning = typeof SHADER_TUNING;
+export type ShaderTuning = Record<keyof typeof SHADER_TUNING, number>;
+
+export interface MountedShader {
+  /** Changes tuning values live, e.g. `tune({ warpStrength: 0.3 })`. */
+  tune: (changes: Partial<ShaderTuning>) => void;
+  /** Stops the animation and removes the canvas. */
+  destroy: () => void;
+}
 
 const VERTEX_SOURCE = /* glsl */ `
 attribute vec2 a_position;
@@ -576,7 +583,7 @@ const createProgram = (
 
 /**
  * Creates the shader canvas inside `parent` and starts animating.
- * Returns a function that stops the animation and removes the canvas.
+ * Returns `tune()` to change tuning values live and `destroy()` to stop and remove it.
  */
 export const mountShader = (
   parent: HTMLElement,
@@ -587,7 +594,7 @@ export const mountShader = (
     opacity = 1,
     className,
   }: ShaderOptions = {},
-): (() => void) => {
+): MountedShader => {
   const canvas = document.createElement("canvas");
   canvas.className = `${styles.canvas}${className ? ` ${className}` : ""}`;
   parent.appendChild(canvas);
@@ -618,14 +625,15 @@ export const mountShader = (
   });
   if (!gl) {
     console.warn("[Shader] WebGL not available");
-    return removeCanvas;
+    return { tune: () => {}, destroy: removeCanvas };
   }
 
   const program = createProgram(gl, VERTEX_SOURCE, FRAGMENT_SOURCE);
-  if (!program) return removeCanvas;
+  if (!program) return { tune: () => {}, destroy: removeCanvas };
 
   gl.useProgram(program);
-  applyShaderTuning(gl, program, SHADER_TUNING);
+  let tuning: ShaderTuning = SHADER_TUNING;
+  applyShaderTuning(gl, program, tuning);
 
   gl.enable(gl.BLEND);
   // Premultiplied alpha blend: source RGB is already scaled by alpha.
@@ -722,13 +730,19 @@ export const mountShader = (
   };
   raf = requestAnimationFrame(draw);
 
-  return () => {
-    cancelAnimationFrame(raf);
-    observer.disconnect();
-    probe1.remove();
-    probe2.remove();
-    gl.deleteBuffer(posBuffer);
-    gl.deleteProgram(program);
-    removeCanvas();
+  return {
+    tune: (changes) => {
+      tuning = { ...tuning, ...changes };
+      applyShaderTuning(gl, program, tuning);
+    },
+    destroy: () => {
+      cancelAnimationFrame(raf);
+      observer.disconnect();
+      probe1.remove();
+      probe2.remove();
+      gl.deleteBuffer(posBuffer);
+      gl.deleteProgram(program);
+      removeCanvas();
+    },
   };
 };

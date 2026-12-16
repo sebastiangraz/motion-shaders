@@ -1,0 +1,12 @@
+.panel {
+  position: fixed;
+  top: 1rem;
+  right: 1rem;
+  width: 14rem;
+}
+
+.field {
+  display: grid;
+  gap: 0.25rem;
+  font-size: 0.875rem;
+}
