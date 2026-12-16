@@ -9,4 +9,4 @@ npm install
 npm run dev
 ```
 
-`src/Shader.tsx` holds the shader as a React component. Its defaults live in `SHADER_TUNING`; colours, speed, opacity and a `tuning` override are props, and all of them apply live. The demo's panel (`src/tuning.tsx`) edits the key values; `src/Color.tsx` is a stand-in colour field until grUI has one.
+`src/Shader.tsx` holds the shader as a React component. Its defaults live in `SHADER_TUNING`; the two mesh colours, a background colour, speed and a `tuning` override are props, and all of them apply live. The demo's panel (`src/tuning.tsx`) edits the key values; `src/Color.tsx` is a stand-in colour field until grUI has one.

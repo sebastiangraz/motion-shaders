@@ -1,10 +1,12 @@
 // From hatchet-marketing's src/components/Shader/Shader.tsx (newer than the doticon copy).
-// The GLSL, SHADER_TUNING values and WebGL helpers are unchanged. Changes here:
+// The mesh GLSL, SHADER_TUNING values and WebGL helpers are otherwise unchanged. Changes here:
 // - a `tuning` prop overrides SHADER_TUNING values live;
 // - the WebGL program is built once and the draw loop picks up prop changes, so the
 //   animation keeps running (rebuilding it would restart the clock);
 // - time advances per frame, so changing `speed` does not jump the animation;
-// - default colours are hatchet's --accent / --accent-1 values instead of the CSS variables.
+// - default colours are hatchet's --accent / --accent-1 values instead of the CSS variables;
+// - a `background` colour is composited in the shader, under the mesh;
+// - no `opacity` prop or fade options (luminance → alpha, vertical mask): they were 1 and 0.
 import { useEffect, useLayoutEffect, useRef } from "react";
 import styles from "./shader.module.css";
 export const COLOR_MIX_SPACE = {
@@ -24,9 +26,9 @@ export type ColorMixSpaceId =
 interface ShaderProps {
   color?: string;
   color2?: string;
+  /** Shows wherever the mesh fades out. `transparent` lets the page show through. */
+  background?: string;
   speed?: string;
-  /** Overall layer strength (0–1). Lower = more of the page shows through. */
-  opacity?: number;
   /** Overrides for `SHADER_TUNING`, applied live. */
   tuning?: Partial<ShaderTuning>;
   className?: string;
@@ -42,9 +44,9 @@ export const SHADER_TUNING = {
   animationTimeScale: 1,
 
   /** Domain warp: UV frequency inside simplex (higher = smaller / finer warp cells). */
-  warpUvScale: 1.8, // default: 1.1
+  warpUvScale: 1.2, // default: 1.1
   /** How strongly UV is pushed by warp noise (mesh “liquidity”). */
-  warpStrength: 0.17, // default: 0.24
+  warpStrength: 0.24, // default: 0.24
   /** Time drift on warp noise (x+, y+, x−, y− channels). */
   warpTimeX1: 0.14, // default: 0.14
   warpTimeY1: 0.09, // default: 0.09
@@ -57,9 +59,9 @@ export const SHADER_TUNING = {
   /** Blob anchor orbit speed (higher = faster drifting blobs). */
   blobDriftScale: 0.11, // default: 0.11
   /** Keep blobs away from UV edges [0–0.5]. */
-  blobAreaInset: 0.2, // default: 0.12
+  blobAreaInset: 0.5, // default: 0.12
   /** Orbit radius in UV space [0–1]. */
-  blobAreaRadius: 0.1, // default: 0.76
+  blobAreaRadius: 0.0, // default: 0.76
   /** Gaussian tightness `exp(-k * d²)` — higher = smaller, sharper blobs. */
   blobGaussianTightness: 5, // default: 3.8
 
@@ -72,7 +74,7 @@ export const SHADER_TUNING = {
   highlightMix: 0.001, // default: 0.12
 
   /** Organic intermix noise: UV scale (higher = finer grain in the blend). */
-  blendNoiseScale: 1.15, // default: 5.5
+  blendNoiseScale: 1.65, // default: 5.5
   blendNoiseTimeX: 0.18, // default: 0.18
   blendNoiseTimeY: 0.4, // default: 0.14
   /** How much blend noise replaces the weighted mesh [0–1] (“complexity”). */
@@ -94,7 +96,7 @@ export const SHADER_TUNING = {
    * Saturation multiplier in linear-light space (1 = neutral, >1 = more vivid, 0 = greyscale).
    * Restores vibrancy without affecting overall luminance.
    */
-  colorSaturation: 1.1, // default: 1.0
+  colorSaturation: 1.3, // default: 1.0
 
   /** Alpha blob: floor + range * peak^power (shape of opaque regions). */
   alphaBlobFloor: 0.3, // default: 0.2
@@ -104,23 +106,8 @@ export const SHADER_TUNING = {
   alphaTroughFadeStart: 0.2, // default: 0.08
   alphaTroughFadeEnd: 0.9, // default: 0.58
 
-  /**
-   * How much RGB luminance drives opacity (0 = off, 1 = strong).
-   * Brighter colors read as more opaque; dark mixes stay more transparent.
-   */
-  colorLuminanceToAlpha: 0, // default: 0.22
-
-  /**
-   * Vertical linear mask (UV space: 0 = bottom of canvas, 1 = top).
-   * Opacity ramps from 0 at `verticalMaskYBottom` to 1 at `verticalMaskYTop`.
-   * Default is full-height linear: opaque at top, transparent at bottom.
-   */
-  verticalMaskYBottom: 0,
-  verticalMaskYTop: 0,
-  verticalMaskPower: 0,
-
   /** Blending space for all color mixes — see `COLOR_MIX_SPACE`. */
-  colorMixSpace: COLOR_MIX_SPACE.SRGB,
+  colorMixSpace: COLOR_MIX_SPACE.OKLAB,
 } as const;
 
 export type ShaderTuning = Record<keyof typeof SHADER_TUNING, number>;
@@ -139,7 +126,7 @@ uniform vec2 u_resolution;
 uniform float u_time;
 uniform vec3 u_color1;
 uniform vec3 u_color2;
-uniform float u_opacity;
+uniform vec4 u_background;
 uniform float u_inputAlpha;
 
 uniform float u_animTimeScale;
@@ -165,9 +152,6 @@ uniform float u_exposure;
 uniform float u_saturation;
 uniform vec3 u_alphaShape;
 uniform vec2 u_alphaTrough;
-uniform float u_lumaToAlpha;
-uniform vec2 u_verticalMask;
-uniform float u_verticalMaskPower;
 uniform int u_colorMixSpace;
 
 const int MIX_SRGB = 0;
@@ -405,20 +389,15 @@ void main() {
   float trough = min(min(d0, d1), min(d2, d3));
   float aBlob = u_alphaShape.x + u_alphaShape.y * pow(peak, u_alphaShape.z);
   aBlob *= 1.0 - smoothstep(u_alphaTrough.x, u_alphaTrough.y, trough);
-  float a = u_opacity * u_inputAlpha * clamp(aBlob, 0.0, 1.0);
-
-  float luma = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
-  float lumaAlpha = mix(1.0, 0.25 + 0.75 * luma, u_lumaToAlpha);
-  a *= clamp(lumaAlpha, 0.0, 1.0);
-
-  // Top = full opacity, bottom = 0 (linear in UV Y; WebGL origin is bottom-left).
-  float vertMask = smoothstep(u_verticalMask.x, u_verticalMask.y, uv.y);
-  a *= pow(vertMask, u_verticalMaskPower);
+  float a = u_inputAlpha * clamp(aBlob, 0.0, 1.0);
 
   // Premultiply alpha before output. WebGL's default premultipliedAlpha:true
   // means the browser compositor expects RGB already scaled by alpha — outputting
   // straight alpha causes the saturated edge colors to bleed as a bright fringe.
-  gl_FragColor = vec4(rgb * a, a);
+  // The mesh then goes over the background as the browser would composite it over
+  // the page (premultiplied "over", sRGB); a transparent background leaves it as is.
+  vec4 bg = vec4(u_background.rgb * u_background.a, u_background.a);
+  gl_FragColor = vec4(rgb * a, a) + bg * (1.0 - a);
 }
 `;
 
@@ -541,9 +520,6 @@ const applyShaderTuning = (
     tuning.alphaTroughFadeStart,
     tuning.alphaTroughFadeEnd,
   );
-  set1f("u_lumaToAlpha", tuning.colorLuminanceToAlpha);
-  set2f("u_verticalMask", tuning.verticalMaskYBottom, tuning.verticalMaskYTop);
-  set1f("u_verticalMaskPower", tuning.verticalMaskPower);
 
   const uMix = loc("u_colorMixSpace");
   if (uMix) gl.uniform1i(uMix, tuning.colorMixSpace);
@@ -576,24 +552,24 @@ const createProgram = (
 };
 
 type LiveProps = Required<
-  Pick<ShaderProps, "color" | "color2" | "speed" | "opacity">
+  Pick<ShaderProps, "color" | "color2" | "background" | "speed">
 > &
   Pick<ShaderProps, "tuning">;
 
 export const Shader = ({
   color = "#3392FF",
   color2 = "#BC46DD",
+  background = "transparent",
   speed = "35s",
-  opacity = 1,
   tuning,
   className,
 }: ShaderProps) => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const rafRef = useRef<number>(0);
   // The draw loop reads the latest props from here, so the program is never rebuilt.
-  const liveRef = useRef<LiveProps>({ color, color2, speed, opacity, tuning });
+  const liveRef = useRef<LiveProps>({ color, color2, background, speed, tuning });
   useLayoutEffect(() => {
-    liveRef.current = { color, color2, speed, opacity, tuning };
+    liveRef.current = { color, color2, background, speed, tuning };
   });
 
   useLayoutEffect(() => {
@@ -668,17 +644,19 @@ export const Shader = ({
     const uTime = gl.getUniformLocation(program, "u_time");
     const uColor1 = gl.getUniformLocation(program, "u_color1");
     const uColor2 = gl.getUniformLocation(program, "u_color2");
-    const uOpacity = gl.getUniformLocation(program, "u_opacity");
+    const uBackground = gl.getUniformLocation(program, "u_background");
     const uInputAlpha = gl.getUniformLocation(program, "u_inputAlpha");
 
     let cycleDuration = 60;
 
+    // The browser parses each colour prop (any CSS colour) into the probe's computed style.
     const probe1 = document.createElement("div");
     const probe2 = document.createElement("div");
-    probe1.style.cssText = PROBE_STYLE;
-    probe2.style.cssText = PROBE_STYLE;
-    document.body.appendChild(probe1);
-    document.body.appendChild(probe2);
+    const probeBg = document.createElement("div");
+    for (const probe of [probe1, probe2, probeBg]) {
+      probe.style.cssText = PROBE_STYLE;
+      document.body.appendChild(probe);
+    }
 
     // Applies whichever props changed since the last frame (all of them on the first).
     let live: LiveProps | null = null;
@@ -688,9 +666,6 @@ export const Shader = ({
       if (!live || next.tuning !== live.tuning) {
         applyShaderTuning(gl, program, { ...SHADER_TUNING, ...next.tuning });
       }
-      if (!live || next.opacity !== live.opacity) {
-        gl.uniform1f(uOpacity, Math.min(1, Math.max(0, next.opacity)));
-      }
       if (!live || next.speed !== live.speed)
         cycleDuration = parseSpeed(next.speed);
       // syncColors() below reads the probes back, so this is all a colour change needs.
@@ -698,34 +673,35 @@ export const Shader = ({
         probe1.style.backgroundColor = next.color;
       if (!live || next.color2 !== live.color2)
         probe2.style.backgroundColor = next.color2;
+      if (!live || next.background !== live.background)
+        probeBg.style.backgroundColor = next.background;
       live = next;
     };
 
-    let prevRaw1 = "";
-    let prevRaw2 = "";
+    let prevRaw = "";
+    let colorsValid = false;
 
+    // Returns whether both mesh colours are valid; the background may be transparent.
     const syncColors = (): boolean => {
       const raw1 = getComputedStyle(probe1).backgroundColor;
       const raw2 = getComputedStyle(probe2).backgroundColor;
-
-      if (raw1 === prevRaw1 && raw2 === prevRaw2) {
-        return prevRaw1 !== "" && prevRaw2 !== "";
-      }
+      const rawBg = getComputedStyle(probeBg).backgroundColor;
+      const raw = `${raw1}|${raw2}|${rawBg}`;
+      if (raw === prevRaw) return colorsValid;
+      prevRaw = raw;
 
       const c1 = parseBgColor(raw1);
       const c2 = parseBgColor(raw2);
-      if (!c1 || !c2) {
-        prevRaw1 = "";
-        prevRaw2 = "";
-        return false;
-      }
+      colorsValid = c1 !== null && c2 !== null;
+      if (!c1 || !c2) return false;
 
-      prevRaw1 = raw1;
-      prevRaw2 = raw2;
       gl.uniform3f(uColor1, c1.rgb[0], c1.rgb[1], c1.rgb[2]);
       gl.uniform3f(uColor2, c2.rgb[0], c2.rgb[1], c2.rgb[2]);
       const inputA = Math.sqrt(c1.a * c2.a);
       gl.uniform1f(uInputAlpha, inputA);
+      const bg = parseBgColor(rawBg);
+      if (bg) gl.uniform4f(uBackground, bg.rgb[0], bg.rgb[1], bg.rgb[2], bg.a);
+      else gl.uniform4f(uBackground, 0, 0, 0, 0);
       return true;
     };
 
@@ -769,6 +745,7 @@ export const Shader = ({
       observer.disconnect();
       probe1.remove();
       probe2.remove();
+      probeBg.remove();
       gl.deleteBuffer(posBuffer);
       gl.deleteProgram(program);
     };

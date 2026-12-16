@@ -7,9 +7,9 @@ import styles from "./tuning.module.css";
 export interface Settings {
   color: string;
   color2: string;
+  background: string;
   /** Seconds per animation cycle (the shader's `speed`). */
   cycle: number;
-  opacity: number;
   tuning: ShaderTuning;
 }
 
@@ -72,39 +72,6 @@ const SECTIONS: { title: string; fields: TuningField[] }[] = [
       },
       { key: "grainStrength", label: "Grain", min: 0, max: 0.5, step: 0.005 },
       { key: "grainScale", label: "Grain scale", min: 0, max: 5, step: 0.05 },
-    ],
-  },
-  {
-    title: "Fade",
-    fields: [
-      {
-        key: "colorLuminanceToAlpha",
-        label: "Luma → alpha",
-        min: 0,
-        max: 3,
-        step: 0.01,
-      },
-      {
-        key: "verticalMaskPower",
-        label: "Mask power",
-        min: 0,
-        max: 5,
-        step: 0.05,
-      },
-      {
-        key: "verticalMaskYBottom",
-        label: "Mask bottom",
-        min: -1,
-        max: 2,
-        step: 0.01,
-      },
-      {
-        key: "verticalMaskYTop",
-        label: "Mask top",
-        min: -1,
-        max: 2,
-        step: 0.01,
-      },
     ],
   },
 ];
@@ -200,14 +167,15 @@ export const Tuning = ({
           />
         )}
       </Field>
-      <NumberField
-        label="Opacity"
-        value={settings.opacity}
-        onChange={(opacity) => onChange({ opacity })}
-        min={0}
-        max={1}
-        step={0.01}
-      />
+      <Field label="Background">
+        {(id) => (
+          <Color
+            id={id}
+            value={settings.background}
+            onValueChange={(background) => onChange({ background })}
+          />
+        )}
+      </Field>
       <NumberField
         label="Cycle (s)"
         value={settings.cycle}

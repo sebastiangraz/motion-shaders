@@ -6,10 +6,11 @@ import { Tuning, type Settings } from "./tuning.tsx";
 const App = () => {
   const [settings, setSettings] = useState<Settings>({
 
-    color: "#D0FF6B",
-    color2: "#001910",
-    cycle: 35,
-    opacity: 1,
+    color: "#001910",
+    color2: "#D0FF6B",
+    // The page's background, so the default look is what it was with a transparent one.
+    background: "#FAFBE4",
+    cycle: 20,
     tuning: SHADER_TUNING,
   });
 
@@ -18,8 +19,8 @@ const App = () => {
       <Shader
         color={settings.color}
         color2={settings.color2}
+        background={settings.background}
         speed={`${settings.cycle}s`}
-        opacity={settings.opacity}
         tuning={settings.tuning}
       />
       <Tuning
