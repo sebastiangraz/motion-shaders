@@ -16,8 +16,9 @@
 // - Where the oil meets the water the light is bent away: a thin dark line on the outline.
 //   Just outside it, the water's meniscus gathers light: a bright fringe, which fills the narrow
 //   gaps between pressed drops.
-// - Every blend is Gaussian: the pixel filter (taps spread as a Gaussian wherever an outline or a
-//   rim is near), the edges' coverage and the rounding where walls meet.
+// - Every blend is Gaussian: the pixel filter (taps spread as a Gaussian wherever an outline is
+//   near; elsewhere everything is smooth, the rims included), the edges' coverage and the
+//   rounding where walls meet.
 // Each drop orbits its place a whole number of times per cycle, so every frame is a function of
 // the phase alone and the cycle's last frame leads straight back into its first.
 import {
@@ -44,8 +45,6 @@ export const MAX_STOPS = 6;
 
 const PARAM_FIELDS = {
   resolution: "vec2f",
-  /** The phase of the cycle, 0–1 (never 1: it wraps to 0). */
-  time: "f32",
   /** Big bubbles across the shorter side. */
   scale: "f32",
   /** Linear: the frame's centre, in pixels. Radial: the gradient's centre. */
@@ -53,10 +52,10 @@ const PARAM_FIELDS = {
   /** Linear: the gradient's direction over its length, per pixel. Radial: (1 / its radius, 0). */
   gradientAxis: "vec2f",
   radial: "f32",
-  stopCount: "f32",
   /** Where in the world the frame's centre is. */
   view: "vec2f",
-  // Each stop's colour in Oklab, and its position along the gradient (0–1), in order.
+  // Each stop's colour in Oklab, and its position along the gradient (0–1), in order; stops past
+  // the last repeat it.
   stop0: "vec4f",
   stop1: "vec4f",
   stop2: "vec4f",
@@ -108,7 +107,7 @@ const TAPS = Array.from({ length: RINGS * SPOKES }, (_, k) => {
 const FRAGMENT = /* wgsl */ `
 ${Params.wgsl}
 @group(0) @binding(0) var<uniform> u: Params;
-// Two vec4s per bubble: (x, y, radius, orbit radius) at rest, and (orbit phase, turns, 0, 0).
+// Per bubble: (x, y, radius, 0), where it is this frame.
 @group(0) @binding(1) var<storage, read> bubbles: array<vec4f>;
 // Per bin: where its bubbles start in \`indices\`, and how many there are.
 @group(0) @binding(2) var<storage, read> ranges: array<vec2u>;
@@ -148,21 +147,24 @@ fn oklabToLinear(lab: vec3f) -> vec3f {
   return invM * lms;
 }
 
+// The gradient between stops a and b, if t is past a; else lab, the colour before it.
+fn stretch(lab: vec3f, a: vec4f, b: vec4f, t: f32) -> vec3f {
+  let along = clamp((t - a.w) / max(b.w - a.w, 1e-6), 0.0, 1.0);
+  return select(lab, mix(a.xyz, b.xyz, along), t > a.w);
+}
+
 // The backdrop at a pixel (which may lie outside the frame): the gradient, mixed in Oklab, as
-// linear sRGB.
+// linear sRGB. Every stretch is walked (those past the last stop are that stop throughout), so
+// nothing indexes the stops.
 fn backdrop(px: vec2f) -> vec3f {
   let rel = px - u.gradientOrigin;
   let t = select(dot(rel, u.gradientAxis) + 0.5, length(rel) * u.gradientAxis.x, u.radial > 0.5);
-  var stops = array<vec4f, 6>(u.stop0, u.stop1, u.stop2, u.stop3, u.stop4, u.stop5);
-  let count = u32(u.stopCount);
-  var lab = stops[0].xyz;
-  for (var i = 1u; i < count; i++) {
-    let a = stops[i - 1u];
-    let b = stops[i];
-    if (t > a.w) {
-      lab = mix(a.xyz, b.xyz, clamp((t - a.w) / max(b.w - a.w, 1e-6), 0.0, 1.0));
-    }
-  }
+  var lab = u.stop0.xyz;
+  lab = stretch(lab, u.stop0, u.stop1, t);
+  lab = stretch(lab, u.stop1, u.stop2, t);
+  lab = stretch(lab, u.stop2, u.stop3, t);
+  lab = stretch(lab, u.stop3, u.stop4, t);
+  lab = stretch(lab, u.stop4, u.stop5, t);
   return max(oklabToLinear(lab), vec3f(0.0));
 }
 
@@ -172,15 +174,12 @@ struct Seen {
   radius: f32,
 }
 
-// Bubble i at u.time, as seen from p.
+// Bubble i, as seen from p.
 fn bubbleAt(i: u32, p: vec2f) -> Seen {
-  let rest = bubbles[2u * i];
-  let motion = bubbles[2u * i + 1u];
-  let angle = TAU * (motion.x + motion.y * u.time);
-  let centre = rest.xy + rest.w * vec2f(cos(angle), sin(angle));
-  var delta = centre - p;
+  let b = bubbles[i];
+  var delta = b.xy - p;
   delta -= u.period * round(delta / u.period);
-  return Seen(delta, rest.z);
+  return Seen(delta, b.z);
 }
 
 // A distance inside a shape, and its gradient (which points further in).
@@ -300,21 +299,23 @@ fn dither(px: vec2f) -> f32 {
   return fract(52.9829189 * fract(dot(px, vec2f(0.06711056, 0.00583715)))) - 0.5;
 }
 
-// The colour at a point of the frame (in pixels), and whether an outline or a rim is near
-// enough that the pixel filter needs all its taps there.
+// The colour at a point of the frame (in pixels), and whether an outline is near enough that the
+// pixel filter needs all its taps there. A rim needs none: however hard it bends the backdrop, it
+// stays smooth.
 struct Shaded {
   color: vec3f,
   near: bool,
 }
 
-fn shade(pos: vec2f) -> Shaded {
-  let side = min(u.resolution.x, u.resolution.y);
-  // Pixels per world unit, and a pixel in world units.
-  let unit = side / max(u.scale, 0.1);
+// Pixels per world unit.
+fn pixelsPerUnit() -> f32 {
+  return min(u.resolution.x, u.resolution.y) / max(u.scale, 0.1);
+}
+
+// The colour at \`pos\` (in pixels), whose world point the warp \`w\` moves.
+fn shade(pos: vec2f, w: Warp) -> Shaded {
+  let unit = pixelsPerUnit();
   let px = 1.0 / unit;
-  let world = u.view + (pos - 0.5 * u.resolution) * px;
-  let p = world - u.period * floor(world / u.period);
-  let w = warp(p);
   let q = w.q - u.period * floor(w.q / u.period);
   let bins = u32(u.binsPerSide);
   let bin = min(vec2u(q / u.binSize), vec2u(bins - 1u));
@@ -418,22 +419,28 @@ fn shade(pos: vec2f) -> Shaded {
   let water = here * (1.0 + 1.5 * fringe) + 0.02 * fringe;
   let color = mix(water, drop, normalCdf(outline.d / (EDGE_BLUR * px)));
 
-  let near = outline.d > -4.0 * px
-    && (shape.d < rim + 3.0 * px || outline.d < 3.0 * lineWidth + 3.0 * px);
+  let near = outline.d > -4.0 * px && outline.d < 3.0 * lineWidth + 3.0 * px;
   return Shaded(color, near);
 }
 
 @fragment
 fn fs(@builtin(position) position: vec4f) -> @location(0) vec4f {
-  // Away from outlines and rims everything is smooth and one sample is the filtered colour;
-  // near them, the filter's every tap.
-  let centre = shade(position.xy);
+  let px = 1.0 / pixelsPerUnit();
+  let world = u.view + (position.xy - 0.5 * u.resolution) * px;
+  let w = warp(world - u.period * floor(world / u.period));
+  // Away from outlines everything is smooth and one sample is the filtered colour; near them,
+  // the filter's every tap.
+  let centre = shade(position.xy, w);
   var color = centre.color;
   if (centre.near) {
     var taps = TAPS;
     color = vec3f(0.0);
     for (var k = 0u; k < ${TAPS.length}u; k++) {
-      color += shade(position.xy + FILTER_SPREAD * taps[k]).color;
+      // Over a pixel the warp is as good as linear (a first-order step is off by a thousandth of
+      // a pixel), so the taps step it rather than evaluate the noise again.
+      let o = FILTER_SPREAD * taps[k];
+      let q = w.q + (w.dx * o.x + w.dy * o.y) * px;
+      color += shade(position.xy + o, Warp(q, w.dx, w.dy)).color;
     }
     color /= ${TAPS.length}.0;
   }
@@ -471,6 +478,10 @@ export class GlassBubbles implements ShaderRenderer<GlassBubblesSettings> {
   readonly #layout: GPUBindGroupLayout;
   #bindGroup: GPUBindGroup | null = null;
   #storage: GPUBuffer[] = [];
+  // Per bubble, two vec4s: (x, y, radius, orbit radius) at rest, and (orbit phase, turns, 0, 0);
+  // and where each is this frame, (x, y, radius, 0), which the shader reads.
+  #motion = new Float32Array(0);
+  #centres = new Float32Array(4);
   // The browser parses each stop's colour (any CSS colour) into a probe's computed style.
   readonly #probes = new ColorProbes(STOP_KEYS);
   #settings: GlassBubblesSettings | null = null;
@@ -570,10 +581,12 @@ export class GlassBubbles implements ShaderRenderer<GlassBubblesSettings> {
 
   #upload({ bubbles, ranges, indices }: ReturnType<typeof binBubbles>) {
     for (const buffer of this.#storage) buffer.destroy();
-    this.#storage = [bubbles, ranges, indices].map((data, i) => {
+    this.#motion = bubbles;
+    // Storage bindings can't be empty.
+    this.#centres = new Float32Array(Math.max(bubbles.length / 2, 4));
+    this.#storage = [this.#centres, ranges, indices].map((data, i) => {
       const buffer = this.#device.createBuffer({
         label: `glass bubbles ${["bubbles", "bins", "indices"][i]}`,
-        // Storage bindings can't be empty.
         size: Math.max(data.byteLength, 16),
         usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
       });
@@ -640,15 +653,26 @@ export class GlassBubbles implements ShaderRenderer<GlassBubblesSettings> {
 
     this.#uniforms.set({
       ...lab,
-      stopCount: stops.length,
       radial: settings.gradient === "radial" ? 1 : 0,
       gradientOrigin,
       gradientAxis,
       resolution: [width, height],
-      // Wrapped, so phase 1 draws exactly what phase 0 does.
-      time: phase - Math.floor(phase),
     });
     this.#uniforms.upload();
+
+    // Where every bubble is: each orbits its place a whole number of times a cycle. Once a frame
+    // here rather than for every bubble a pixel looks at. The phase is wrapped, so phase 1 draws
+    // exactly what phase 0 does.
+    const time = phase - Math.floor(phase);
+    const motion = this.#motion;
+    const centres = this.#centres;
+    for (let i = 0, j = 0; i < motion.length; i += 8, j += 4) {
+      const angle = 2 * Math.PI * (motion[i + 4] + motion[i + 5] * time);
+      centres[j] = motion[i] + motion[i + 3] * Math.cos(angle);
+      centres[j + 1] = motion[i + 1] + motion[i + 3] * Math.sin(angle);
+      centres[j + 2] = motion[i + 2];
+    }
+    this.#device.queue.writeBuffer(this.#storage[0], 0, centres);
     this.#pass.draw(encoder, target, [this.#bindGroup]);
     return true;
   }
