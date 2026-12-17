@@ -107,6 +107,8 @@ const NOISE_NORM = 1.4;
 
 // How much the lobes change with where a point is, besides the way round or across it lies.
 const LOBE_DRIFT = 0.5;
+// A climbing front starts below the frame by this many times the furthest its unevenness reaches.
+const LEAD_MARGIN = 1.1;
 // The ragged edge: its finest features' frequency (per shorter side), and how far it moves the
 // outline at a roughness of 1, as a share of the distance travelled.
 const RAGGED_FREQ = 28.0;
@@ -309,9 +311,10 @@ struct Bloom {
 }
 
 // A bloom \`age\` cycles after its drop landed, at a point the water must go \`dist\` to reach,
-// where the bands stray by \`bands\` and the paint has wicked \`wicked\` further along the fibres
-// (in the bands, and at the front); \`px\` is a pixel's width in \`dist\` and in the front's wicking.
-fn bloom(age: f32, dist: f32, bands: f32, wicked: vec2f, px2: vec2f) -> Bloom {
+// starting \`lead\` before the frame (a climbing front), where the bands stray by \`bands\` and the
+// paint has wicked \`wicked\` further along the fibres (in the bands, and at the front); \`px\` is a
+// pixel's width in \`dist\` and in the front's wicking.
+fn bloom(age: f32, dist: f32, lead: f32, bands: f32, wicked: vec2f, px2: vec2f) -> Bloom {
   // How far the water has got, and how far in from its front the point is. The water wicks along
   // the fibres too, so its front frays as the bands do; but the fibres are as long as they are, so
   // a drop that has just landed, smaller than they reach, frays only as it grows past them.
@@ -319,7 +322,7 @@ fn bloom(age: f32, dist: f32, bands: f32, wicked: vec2f, px2: vec2f) -> Bloom {
   // \`dist\`, as the fibres' steepness is only estimated over 2 × 2 pixels and would show as blocks.
   // The water runs out along fibres more than it holds back from them, so the front frays mostly
   // outwards.
-  let reach = u.reach * pow(max(age, 1e-6), u.spread);
+  let reach = (u.reach + lead) * pow(max(age, 1e-6), u.spread);
   let frays = smoothstep(0.0, FEATHER_GROW, reach)
     * (max(wicked.y, 0.0) + FEATHER_INWARD * min(wicked.y, 0.0));
   let soaked = reach - (dist - frays);
@@ -331,9 +334,10 @@ fn bloom(age: f32, dist: f32, bands: f32, wicked: vec2f, px2: vec2f) -> Bloom {
   let fronts = reach * u.lag;
   let lags = 2.0 * (reach - fronts);
   let cover = wet * clamp(soaked / max(lags, vec3f(1e-6)), vec3f(0.0), vec3f(1.0));
-  // Feathering frays the bands, the paint inside them carried out along the fibres.
-  let banded = dist - wicked.x;
-  let pig = pigment(banded / max(fronts, vec3f(1e-6)) + bands);
+  // Feathering frays the bands, the paint inside them carried out along the fibres. The bands are
+  // laid out from where the water comes into the frame.
+  let banded = dist - wicked.x - lead;
+  let pig = pigment(banded / max(fronts - lead, vec3f(1e-6)) + bands);
   // The tide line, where the water stops: no wider than a small bloom can hold, no narrower than
   // a pixel or so, and built up as the front slows, so a drop that has just landed has hardly any.
   // Every pigment piles up there, lagging or not. It runs along the front frayed only a little,
@@ -344,7 +348,7 @@ fn bloom(age: f32, dist: f32, bands: f32, wicked: vec2f, px2: vec2f) -> Bloom {
   let depth = select(lined, -EDGE_OUTSIDE * lined, lined < 0.0);
   let ring = u.edge * smoothstep(0.0, EDGE_SETTLE, age) * (EDGE_LINE * exp(-depth / width)
     + EDGE_BAND * exp(-depth / (EDGE_BAND_WIDTH * width)));
-  let piled = pigment(vec3f(banded / max(reach, 1e-6) + bands));
+  let piled = pigment(vec3f(banded / max(reach - lead, 1e-6) + bands));
   return Bloom(
     cover * pig,
     wet * ring * (piled + EDGE_NEUTRAL),
@@ -414,7 +418,15 @@ fn fs(@builtin(position) position: vec4f) -> @location(0) vec4f {
   let ragged = fbm(p * RAGGED_FREQ, 3u, seed + 8u);
   let uneven = 1.0 + u.wobble * lobes + u.roughness * RAGGED * ragged
     + u.streaks * STREAK_OUTLINE * streak;
-  let dist = straight * max(uneven, 0.1);
+  // Round a drop the unevenness grows with the distance travelled, so a young bloom is the shape
+  // it grows into, only smaller; it grows past its smallest in a few frames. A climbing front
+  // would come in flat that way and stay flat for long, so there it is as strong everywhere as
+  // at the end of the front's reach, and the front starts \`lead\` below the frame, further than
+  // the unevenness can reach either way: each front comes in as rough as the last, and none shows
+  // the moment it starts.
+  let lead = select(0.0, LEAD_MARGIN * u.reach
+    * (u.wobble + u.roughness * RAGGED + u.streaks * STREAK_OUTLINE), linear);
+  let dist = select(straight * max(uneven, 0.1), straight + lead + u.reach * (uneven - 1.0), linear);
 
   let bands = u.bleed * fbm(p / u.bleedScale, 3u, seed + 12u) + u.streaks * STREAK_BANDS * streak;
   // How far the paint has wicked along the fibres: in the bands, and at the water's front, which
@@ -432,8 +444,8 @@ fn fs(@builtin(position) position: vec4f) -> @location(0) vec4f {
 
   // The newest bloom, and the last, which fades as the newest spreads, its bands first and its
   // tide line after, and is washed out where the newest has spread.
-  let newest = bloom(u.time, dist, bands, wicked, px);
-  let last = bloom(u.time + 1.0, dist, bands, wicked, px);
+  let newest = bloom(u.time, dist, lead, bands, wicked, px);
+  let last = bloom(u.time + 1.0, dist, lead, bands, wicked, px);
   let fading = vec2f(BANDS_FADE, 1.0) * max(u.fade, 1e-4);
   let f = clamp(u.time / fading, vec2f(0.0), vec2f(1.0));
   let left = 1.0 - f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
