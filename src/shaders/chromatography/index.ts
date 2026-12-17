@@ -97,7 +97,7 @@ export const chromatography: ShaderDefinition<ChromatographySettings> = {
     roughness: 0.5,
     bleed: 0.25,
     bleedScale: 0.17,
-    streaks: 0.55,
+    streaks: 0.35,
     feather: 0.25,
     featherSize: 1.4,
     separation: 0.06,
