@@ -20,8 +20,8 @@
 // - With separation, the pigments absorbing red, green and blue travel at slightly different
 //   rates, so the bands and the tide line split into colours.
 // - Paint wicks along the paper's fibres (feathering), so the bands' boundaries fray into hairs
-//   that run with the flow and a tangle of short fibres at every angle; the water's front, and its
-//   tide line, keep their own outline.
+//   that run with the flow and a tangle of short fibres at every angle. The water's front frays
+//   too, mostly outwards and along the hairs, and its tide line follows it only loosely.
 // - The paper has a tooth, lit from the top left, and pigment settles in its hollows.
 // Each cycle a new drop lands where the last did, while the last bloom fades and, where the new
 // one spreads, is washed out. A bloom's every frame is a function of its age alone, and the
@@ -143,6 +143,12 @@ const FEATHER_TANGLE_SHARP = 6.0;
 const FEATHER_TANGLE_MEAN = 0.316;
 const FEATHER_TANGLE = 0.5;
 const FEATHER_REACH = 10.0;
+// The water's front frays as fully as the bands once a bloom has reached this far (shorter sides),
+// and where the fibres hold the paint back, it holds back only this share as much.
+const FEATHER_GROW = 0.1;
+const FEATHER_INWARD = 0.25;
+// How much the tangle frays the front, against FEATHER_TANGLE for the bands.
+const FEATHER_FRONT_TANGLE = 0.15;
 const FEATHER_DENSITY = 0.1;
 // The tide line: at an edge of 1, how many times the pigment's absorbance it adds at the front,
 // falling away inwards over the edge's width, and a broader rise in the last band, over
@@ -154,6 +160,10 @@ const EDGE_BAND = 0.6;
 const EDGE_BAND_WIDTH = 8.0;
 const EDGE_NEUTRAL = 0.5;
 const EDGE_MIN_PX = 1.2;
+// How much of the front's fraying the tide line follows, and how many times faster it falls away
+// outside it than inside.
+const EDGE_FRAY = 0.3;
+const EDGE_OUTSIDE = 3.0;
 // Where the newest bloom has spread, it washes out the last over this share of its own reach.
 const WASH_SOFT = 0.08;
 // The last bloom's bands fade in this share of the time its tide line takes, so for a while a
@@ -232,10 +242,11 @@ fn fbm(p: vec2f, octaves: u32, seed: u32) -> f32 {
 }
 
 // How much further than its band the paint has wicked along the paper's fibres here, about ±1
-// (further where positive). \`way\` (round a drop), \`across\` (across a front) and \`straight\` say
-// where the point lies in the flow; \`side\` is the frame's shorter side in pixels.
+// (further where positive): along hairs that run with the flow, and along the tangle. \`way\` (round
+// a drop), \`across\` (across a front) and \`straight\` say where the point lies in the flow; \`side\`
+// is the frame's shorter side in pixels.
 fn feathering(p: vec2f, way: vec2f, across: f32, straight: f32, linear: bool, side: f32,
-    seed: u32) -> f32 {
+    seed: u32) -> vec2f {
   let fibre = u.featherSize;
   // Hairs: noise stretched along the flow, wavering sideways. Round a drop they are counted in
   // whole fibres' widths, so the last meets the first, and they narrow towards its centre, where
@@ -259,7 +270,7 @@ fn feathering(p: vec2f, way: vec2f, across: f32, straight: f32, linear: bool, si
     * vec2f(noised(bendAt, seed + 7u).x, noised(bendAt + vec2f(31.0, 17.0), seed + 8u).x);
   let tangle = fibresAlong(q, 0.4, seed + 4u) + fibresAlong(q, 1.45, seed + 5u)
     + fibresAlong(q, 2.5, seed + 6u) - 3.0 * FEATHER_TANGLE_MEAN;
-  return hairs + FEATHER_TANGLE * tangle;
+  return vec2f(hairs, tangle);
 }
 
 // One layer of the tangle: ridges of noise stretched FEATHER_FIBRE times along \`angle\`, thinned
@@ -298,28 +309,39 @@ struct Bloom {
 }
 
 // A bloom \`age\` cycles after its drop landed, at a point the water must go \`dist\` to reach,
-// where the bands stray by \`bands\` and the paint has wicked \`wicked\` further along the fibres;
-// \`px\` is a pixel's width in \`dist\`.
-fn bloom(age: f32, dist: f32, bands: f32, wicked: f32, px: f32) -> Bloom {
-  // How far the water has got, and how far in from its front the point is.
+// where the bands stray by \`bands\` and the paint has wicked \`wicked\` further along the fibres
+// (in the bands, and at the front); \`px\` is a pixel's width in \`dist\` and in the front's wicking.
+fn bloom(age: f32, dist: f32, bands: f32, wicked: vec2f, px2: vec2f) -> Bloom {
+  // How far the water has got, and how far in from its front the point is. The water wicks along
+  // the fibres too, so its front frays as the bands do; but the fibres are as long as they are, so
+  // a drop that has just landed, smaller than they reach, frays only as it grows past them.
+  // Its edge is smoothed over a pixel of the frayed front; everything else is measured in pixels of
+  // \`dist\`, as the fibres' steepness is only estimated over 2 × 2 pixels and would show as blocks.
+  // The water runs out along fibres more than it holds back from them, so the front frays mostly
+  // outwards.
   let reach = u.reach * pow(max(age, 1e-6), u.spread);
-  let soaked = reach - dist;
-  let wet = clamp(soaked / px + 0.5, 0.0, 1.0);
+  let frays = smoothstep(0.0, FEATHER_GROW, reach)
+    * (max(wicked.y, 0.0) + FEATHER_INWARD * min(wicked.y, 0.0));
+  let soaked = reach - (dist - frays);
+  let px = px2.x;
+  let wet = clamp(soaked / (px + smoothstep(0.0, FEATHER_GROW, reach) * px2.y) + 0.5, 0.0, 1.0);
   // How far each channel's pigment has got (the fastest keeps up with the water), and where the
   // point lies in its bands. A pigment that lags thins out on its way to the water's front, over
   // twice as far as it lags, so its edge is a soft gradient rather than a band of pure colour.
   let fronts = reach * u.lag;
   let lags = 2.0 * (reach - fronts);
   let cover = wet * clamp(soaked / max(lags, vec3f(1e-6)), vec3f(0.0), vec3f(1.0));
-  // Feathering frays the bands, the paint inside them carried out along the fibres, but not the
-  // water's own front.
-  let banded = dist - wicked;
+  // Feathering frays the bands, the paint inside them carried out along the fibres.
+  let banded = dist - wicked.x;
   let pig = pigment(banded / max(fronts, vec3f(1e-6)) + bands);
   // The tide line, where the water stops: no wider than a small bloom can hold, no narrower than
   // a pixel or so, and built up as the front slows, so a drop that has just landed has hardly any.
-  // Every pigment piles up there, lagging or not.
+  // Every pigment piles up there, lagging or not. It runs along the front frayed only a little,
+  // falling away inwards over its width and faster outwards, so the fibres that reach past it show
+  // the outer band's colour rather than each being outlined.
   let width = max(min(u.edgeWidth, 0.2 * reach), EDGE_MIN_PX * px);
-  let depth = max(soaked, 0.0);
+  let lined = reach - (dist - EDGE_FRAY * frays);
+  let depth = select(lined, -EDGE_OUTSIDE * lined, lined < 0.0);
   let ring = u.edge * smoothstep(0.0, EDGE_SETTLE, age) * (EDGE_LINE * exp(-depth / width)
     + EDGE_BAND * exp(-depth / (EDGE_BAND_WIDTH * width)));
   let piled = pigment(vec3f(banded / max(reach, 1e-6) + bands));
@@ -393,11 +415,16 @@ fn fs(@builtin(position) position: vec4f) -> @location(0) vec4f {
   let uneven = 1.0 + u.wobble * lobes + u.roughness * RAGGED * ragged
     + u.streaks * STREAK_OUTLINE * streak;
   let dist = straight * max(uneven, 0.1);
-  let px = max(fwidth(dist), 1e-6);
 
   let bands = u.bleed * fbm(p / u.bleedScale, 3u, seed + 12u) + u.streaks * STREAK_BANDS * streak;
-  let fibres = u.feather * feathering(p, way, across, straight, linear, side, seed + 10u);
-  let wicked = FEATHER_REACH * u.featherSize * fibres;
+  // How far the paint has wicked along the fibres: in the bands, and at the water's front, which
+  // the tangle's fibres at every angle would break into specks, so it frays mostly along hairs.
+  let strands = u.feather * feathering(p, way, across, straight, linear, side, seed + 10u);
+  let fibres = strands.x + FEATHER_TANGLE * strands.y;
+  let wicked = FEATHER_REACH * u.featherSize
+    * vec2f(fibres, strands.x + FEATHER_FRONT_TANGLE * strands.y);
+  // A pixel's width in \`dist\` and in the front's fraying, so a bloom can smooth its edge over one.
+  let px = vec2f(max(fwidth(dist), 1e-6), fwidth(wicked.y));
   let paper = paperAt(p, seed + 5u);
   let settled = max(1.0 - u.granulation * GRANULATION * paper.height, 0.0)
     * max(1.0 + u.streaks * STREAK_DENSITY * streak, 0.0)

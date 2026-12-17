@@ -48,8 +48,8 @@ export interface ChromatographySettings extends ShaderSettings {
   /** Streaks along the flow, where fibres channel the pigment (0–1). */
   streaks: number;
   /** Paint wicking along the paper's fibres, so the bands' boundaries fray into fuzzy hairs and
-   * tangles: its strength (0–1), and a fibre's width in pixels of a frame 1080 pixels on its
-   * shorter side. The water's front stays as it is. */
+   * tangles, and the shape's own outline into hairs: its strength (0–1), and a fibre's width in
+   * pixels of a frame 1080 pixels on its shorter side. */
   feather: number;
   featherSize: number;
   /** How far the pigments' own fronts separate, -1–1: the further from 0, the more the
@@ -87,19 +87,19 @@ export const chromatography: ShaderDefinition<ChromatographySettings> = {
     centerY: 50,
     size: 40,
     angle: 0,
-    reach: 80,
-    cycle: 12,
-    spread: 0.5,
-    fade: 0.6,
+    reach: 90,
+    cycle: 6,
+    spread: 0.4,
+    fade: 1,
     wash: 0.8,
     wobble: 0.2,
     wobbleScale: 0.5,
     roughness: 0.5,
     bleed: 0.25,
     bleedScale: 0.3,
-    streaks: 0.3,
+    streaks: 0.5,
     feather: 0.6,
-    featherSize: 4,
+    featherSize: 1.9,
     separation: 0.06,
     edge: 0.8,
     edgeWidth: 0.4,
